@@ -309,7 +309,7 @@ export async function runOnce(state, { loadSheet, check, send, today = todayJst(
       state.active[w.key] = true;
       const { hotel, vacant } = await check(w, cache);
       count.hits += vacant.length;
-      reports.push(`■ ${hotel.name}\n${condText(w)}\n${vacant.length ? vacant.map(v => roomText(v, w)).join('\n') : '・空室なし'}`);
+      reports.push(`■ ${hotel.name}\n${condText(w)}\n${vacant.length ? `${vacant.map(v => roomText(v, w)).join('\n')}\n予約はこちら\n${bookingUrl(hotel.hotelCode, w)}` : '・空室なし'}`);
 
       const done = (state.notified[w.key] ??= {}); // 部屋タイプ → 満室が続いた回数
       const roomKey = v => hide(`${w.key}|${v.id}`);

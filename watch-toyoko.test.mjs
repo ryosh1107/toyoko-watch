@@ -73,7 +73,10 @@ test('1行の誤りは一度だけ知らせ、他の行は監視を続ける', a
     loadSheet: async () => HEAD + 'ON,A,,禁煙,1,1,あした,1,\r\nON,B,,禁煙,1,1,2027/01/17,1,',
     check: async () => ({ hotel: { name: 'B', hotelCode: '00002' }, vacant: [{ id: 'S', name: 'シングル', smoking: false, general: 1, member: 1 }] }),
   };
-  await runOnce(state, opt); await runOnce(state, opt);
+  await runOnce(state, opt);
+  const { reports } = await runOnce(state, opt);
+  assert.match(reports[1], /予約はこちら\nhttps:.*hotel=00002&start=2027-01-17/, 'テストのメールにも予約リンクを付ける');
+  assert.match(sent[1], /予約はこちら\nhttps:.*hotel=00002&start=2027-01-17/);
   assert.equal(sent.length, 2);
   assert.match(sent[0], /2行目/); assert.match(sent[1], /残り1室/);
 });
