@@ -28,8 +28,11 @@ export const addDays = (d, n) => new Date(Date.parse(d + 'T00:00:00Z') + n * 864
 export const hide = s => createHmac('sha256', env.SHEET_ID || 'local').update(s).digest('hex');
 const nowText = () => new Date().toLocaleTimeString('ja-JP', { timeZone: 'Asia/Tokyo' });
 
-// 書き間違いなど、シートを直せば解決するエラー（すぐ1回だけ知らせる）
-export class SheetError extends Error {}
+// 書き間違いなど、シートを直せば解決するエラー（1回だけ知らせる）。
+// after は知らせるまでの回数。入力の途中や、サイトの一時的な不調かもしれないものは、続いたときだけ知らせる
+export class SheetError extends Error {
+  constructor(message, after = 1) { super(message); this.after = after; }
+}
 
 // ---------- スプレッドシート ----------
 export function parseCsv(text) {
@@ -61,7 +64,8 @@ export function parseSheet(csv) {
   }
   return body
     .map((cells, i) => ({ line: i + 2, get: h => String(cells[col[h]] ?? '').trim() }))
-    .filter(r => ['on', 'true', '1', '○', '◯', '✓'].includes(norm(r.get('監視'))));
+    .filter(r => ['on', 'true', '1', '○', '◯', '✓'].includes(norm(r.get('監視'))))
+    .filter(r => r.get('店舗名') || r.get('チェックイン')); // ONだけ選んだ行は、まだ書いていないとみなす
 }
 
 // 1行を監視条件に直す
@@ -73,7 +77,8 @@ export function toWatch(row) {
     return n;
   };
   const hotel = row.get('店舗名');
-  if (!hotel) throw new SheetError('店舗名が空です');
+  if (!hotel) throw new SheetError('店舗名が空です', 5);
+  if (!row.get('チェックイン')) throw new SheetError('チェックインが空です', 5);
   const m = norm(row.get('チェックイン')).match(/^(\d{4})[/\-.年](\d{1,2})[/\-.月](\d{1,2})日?$/);
   const checkin = m && `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
   if (!checkin || Number.isNaN(Date.parse(checkin)) || addDays(checkin, 0) !== checkin) {
@@ -175,9 +180,13 @@ async function fetchRooms(code, w, cache) {
     if (!cache.has(k)) {
       const d = await api('hotels.availabilities.calendar',
         { hotelCode: code, checkinDate: jstMidnight(from), numberOfPeople: w.people, smokingType: 'all' }, ['checkinDate']);
-      if (!d.rooms?.length || !d.rooms.every(r => Array.isArray(r.vacant) && r.vacant.some(v => v.date === from))) {
-        throw new Error('空室カレンダーが空です（予約の対象外の日・人数か、サイトの作りが変わった可能性）');
+      const readable = r => Array.isArray(r.vacant) && r.vacant.some(v => v.date === from)
+        && r.vacant.every(v => Number.isInteger(v.generalVacantRoom) && Number.isInteger(v.membershipVacantRoom));
+      if (!Array.isArray(d.rooms) || !d.rooms.every(readable)) {
+        throw new Error('空室カレンダーが読めません（サイトの作りが変わった可能性）');
       }
+      // 対象外の日や人数では部屋が0件になる。この行だけの問題なので、ほかの行の間隔はのばさない
+      if (!d.rooms.length) throw new SheetError('この日付・人数の空室情報がサイトにありません（まだ予約できない日か、1室の人数が多すぎる可能性）', 3);
       cache.set(k, d.rooms);
     }
     for (const r of cache.get(k)) {
@@ -282,7 +291,7 @@ export async function sendMail(text) {
 }
 
 // ---------- 1回分のチェック ----------
-export const newState = () => ({ notified: {}, active: {}, rowErrors: {}, fails: 0, failNotified: false });
+export const newState = () => ({ notified: {}, active: {}, ended: {}, rowErrors: {}, fails: 0, failNotified: false });
 
 export async function runOnce(state, { loadSheet, check, send, today = todayJst() }) {
   const cache = new Map();
@@ -301,7 +310,8 @@ export async function runOnce(state, { loadSheet, check, send, today = todayJst(
         if (state.active[w.key]) {
           await send(`🏁 チェックイン日を過ぎたので監視を終了しました\n${w.hotel}　${condText(w)}`);
           delete state.active[w.key];
-        }
+          state.ended[w.key] = true;
+        } else if (!state.ended[w.key]) throw new SheetError(`チェックイン「${row.get('チェックイン')}」は過ぎています`);
         delete state.notified[w.key];
         continue;
       }
@@ -329,10 +339,9 @@ export async function runOnce(state, { loadSheet, check, send, today = todayJst(
         const k = hide(`${w?.key ?? row.line}|${e.message}`);
         errorsNow.add(k);
         reports.push(`■ ${row.line}行目\n・⚠ ${e.message}`);
-        if (!state.rowErrors[k]) {
-          await send(`⚠ 監視リストの${row.line}行目を確認してください\n${e.message}`);
-          state.rowErrors[k] = true;
-        }
+        const n = Number(state.rowErrors[k] ?? 0) + 1; // 続いた回数
+        if (n === e.after) await send(`⚠ 監視リストの${row.line}行目を確認してください\n${e.message}`);
+        state.rowErrors[k] = n;
       } else {
         lastError = e;
         reports.push(`■ ${row.line}行目\n・⚠ ${e.message}`);
@@ -341,6 +350,7 @@ export async function runOnce(state, { loadSheet, check, send, today = todayJst(
   }
   // OFFにした行・直した行の記録は消す（またONにしたら改めて通知する）
   for (const k of Object.keys(state.active)) if (!seen.has(k)) delete state.active[k];
+  for (const k of Object.keys(state.ended)) if (!seen.has(k)) delete state.ended[k];
   for (const k of Object.keys(state.notified)) if (!seen.has(k)) delete state.notified[k];
   for (const k of Object.keys(state.rowErrors)) if (!errorsNow.has(k)) delete state.rowErrors[k];
   return { count, reports, lastError };
@@ -355,7 +365,7 @@ async function loadSheet() {
   return r.text();
 }
 
-async function main() {
+export async function main() {
   for (const k of ['MAIL_USER', 'MAIL_PASSWORD', 'MAIL_TO']) {
     if (!DRY_RUN && !env[k]?.trim()) throw new Error(`${k} が設定されていません`);
   }
