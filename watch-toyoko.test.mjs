@@ -1,7 +1,8 @@
 // 実行: node --test
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseSheet, toWatch, jpName, typeMatches, findVacant, runOnce, newState, SheetError, bookingUrl } from './watch-toyoko.mjs';
+import net from 'node:net';
+import { parseSheet, toWatch, jpName, typeMatches, findVacant, runOnce, newState, SheetError, bookingUrl, buildMail, sendMail } from './watch-toyoko.mjs';
 
 const HEAD = '監視,店舗名,部屋タイプ,禁煙・喫煙,人数,部屋数,チェックイン,泊数,メモ\r\n';
 const watch = line => toWatch(parseSheet(HEAD + line)[0]);
@@ -52,7 +53,7 @@ test('通知：重複なし、満室が2回続いた後は再通知、送信失�
   const v = { id: 'SK', name: 'シングル', smoking: false, general: 2, member: 2 };
   const go = (today = '2027-01-01') => runOnce(state, {
     today, loadSheet: async () => sheet, check: async () => ({ hotel: { name: '東横INN A', hotelCode: '00001' }, vacant }),
-    send: async t => { if (fail) throw new Error('LINE'); sent.push(t); },
+    send: async t => { if (fail) throw new Error('送信失敗'); sent.push(t); },
   });
   await go(); assert.equal(sent.length, 0);
   vacant = [v]; fail = true;
@@ -79,4 +80,58 @@ test('1行の誤りは一度だけ知らせ、他の行は監視を続ける', a
 
 test('予約リンク', () => {
   assert.match(bookingUrl('00059', watch('ON,A,,禁煙,2,1,2027/01/31,1,')), /hotel=00059&start=2027-01-31&end=2027-02-01&room=1&people=2&smoking=noSmoking/);
+});
+
+const decode = mail => {
+  const [head, body] = mail.split('\r\n\r\n');
+  return {
+    head, text: Buffer.from(body, 'base64').toString(),
+    subject: [...head.matchAll(/=\?UTF-8\?B\?(.*?)\?=/g)].map(m => Buffer.from(m[1], 'base64').toString()).join(''),
+  };
+};
+
+test('メールの組み立て：長い日本語の件名と本文', () => {
+  const text = '🏨 空室あり：東横INN新宿御苑前駅3番出口とても長い名前の店舗 1/17(日)\n\n' + 'シングル（禁煙）残り1室\n'.repeat(20);
+  const mail = buildMail(text, 'from@example.com', ['a@example.com', 'b@example.com']);
+  const d = decode(mail);
+  assert.equal(d.subject, text.split('\n')[0]);
+  assert.equal(d.text, text);
+  assert.match(d.head, /^To: a@example\.com, b@example\.com\r$/m);
+  assert.ok(mail.split('\r\n').every(l => l.length <= 78));
+});
+
+test('メール送信：模擬サーバーに届き、ログイン失敗はエラーになる', async () => {
+  let accept = true, got = '', auth = '', rcpt = [];
+  const server = net.createServer(c => {
+    let data = false, buf = '';
+    c.on('error', () => {});
+    c.write('220 test\r\n');
+    c.on('data', d => {
+      buf += d;
+      for (let i; (i = buf.indexOf('\r\n')) >= 0;) {
+        const l = buf.slice(0, i); buf = buf.slice(i + 2);
+        if (data) { if (l === '.') { data = false; c.write('250 ok\r\n'); } else got += l + '\r\n'; }
+        else if (/^EHLO/i.test(l)) c.write('250-test\r\n250 AUTH PLAIN\r\n');
+        else if (/^AUTH PLAIN$/i.test(l)) c.write('334 \r\n');
+        else if (/^AUTH PLAIN /i.test(l) || /^[A-Za-z0-9+/=]{12,}$/.test(l)) { auth = Buffer.from(l.replace(/^AUTH PLAIN /i, ''), 'base64').toString(); c.write(accept ? '235 ok\r\n' : '535 no\r\n'); }
+        else if (/^RCPT/i.test(l)) { rcpt.push(l); c.write('250 ok\r\n'); }
+        else if (/^DATA/i.test(l)) { data = true; c.write('354 go\r\n'); }
+        else if (/^QUIT/i.test(l)) c.end('221 bye\r\n');
+        else c.write('250 ok\r\n');
+      }
+    });
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  Object.assign(process.env, {
+    SMTP_URL: 'smtp://127.0.0.1:' + server.address().port,
+    MAIL_USER: 'from@example.com', MAIL_PASSWORD: 'ab"c d\\ef gh', MAIL_TO: 'a@example.com, b@example.com',
+  });
+  try {
+    await sendMail('🏨 空室あり\n本文です');
+    assert.equal(auth, '\0from@example.com\0ab"cd\\efgh');
+    assert.equal(rcpt.length, 2);
+    assert.equal(decode(got).text, '🏨 空室あり\n本文です');
+    accept = false;
+    await assert.rejects(sendMail('x'), /ログインできません/);
+  } finally { server.close(); }
 });

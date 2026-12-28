@@ -1,8 +1,11 @@
-// 東横インの空室監視 → LINE通知
+// 東横インの空室監視 → メール通知
 // 監視する店舗・部屋は Google スプレッドシートで管理し、毎回読み直す（ON/OFFや追加がすぐ反映される）。
 // 公開リポジトリのログは誰でも見られるので、店舗名や日付はログに出さず件数だけにする。
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
 const SITE = 'https://www.toyoko-inn.com';
@@ -13,7 +16,7 @@ const REQUEST_GAP_MS = 1000;   // サイトへの連続アクセスの間隔
 const ERROR_NOTIFY_AFTER = 3;  // 通信エラーはこの回数続いたら知らせる
 const CLEAR_AFTER = 2;         // この回数続けて満室なら「通知済み」を消す（出たり消えたりでの連投防止）
 const TEST = env.TEST_MODE === 'true';
-const DRY_RUN = env.DRY_RUN === 'true'; // LINEに送らず画面に出す（手元での確認用）
+const DRY_RUN = env.DRY_RUN === 'true'; // メールを送らず画面に出す（手元での確認用）
 const STATE = env.STATE_FILE || 'state/state.json';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -220,21 +223,59 @@ export function bookingUrl(code, w) {
   });
 }
 export const vacancyMessage = (hotel, w, vacant) => [
-  '🏨 東横インに空室が出ました！', hotel.name, condText(w), '', ...vacant.map(v => roomText(v, w)), '',
+  `🏨 空室あり：${hotel.name} ${md(w.checkin)}`, '', condText(w), '', ...vacant.map(v => roomText(v, w)), '',
   ...(w.rooms > 1 ? ['※同じ部屋タイプで希望の室数がそろうかは予約画面で確認してください', ''] : []),
   '予約はこちら', bookingUrl(hotel.hotelCode, w),
 ].join('\n');
 
+const b64 = t => Buffer.from(t, 'utf8').toString('base64');
+
+// 件名は1行目。日本語の件名は短く区切って符号化する決まり（RFC 2047）
+export function buildMail(text, from, to, date = new Date()) {
+  const subject = text.split('\n')[0];
+  const chunks = [...subject].reduce((acc, c) => {
+    if (Buffer.byteLength(acc.at(-1) + c) > 42) acc.push('');
+    acc[acc.length - 1] += c;
+    return acc;
+  }, ['']);
+  return [
+    `From: ${from}`, `To: ${to.join(', ')}`,
+    `Subject: ${chunks.map(c => `=?UTF-8?B?${b64(c)}?=`).join('\r\n ')}`,
+    `Date: ${date.toUTCString().replace('GMT', '+0000')}`, `Message-ID: <${randomUUID()}@toyoko-watch>`,
+    'MIME-Version: 1.0', 'Content-Type: text/plain; charset=UTF-8', 'Content-Transfer-Encoding: base64', '',
+    b64(text).replace(/.{76}/g, '$&\r\n'), '',
+  ].join('\r\n');
+}
+
+// curl でメールを送る。パスワードは他から見えないよう、引数ではなく標準入力で渡す。
 // 送れなかったときはエラーにする（「通知済み」にせず、次の回でもう一度送るため）
-async function sendLine(text) {
-  if (DRY_RUN) { console.log(`--- LINE（送信しない確認モード）---\n${text}\n---`); return; }
-  const r = await fetch('https://api.line.me/v2/bot/message/broadcast', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${env.LINE_TOKEN}` },
-    body: JSON.stringify({ messages: [{ type: 'text', text: text.slice(0, 4900) }] }),
-    signal: AbortSignal.timeout(20000),
-  });
-  if (!r.ok) throw new Error(`LINEに送信できません（HTTP ${r.status}）`);
+export async function sendMail(text) {
+  if (DRY_RUN) { console.log(`--- メール（送信しない確認モード）---\n${text}\n---`); return; }
+  const from = env.MAIL_USER.trim();
+  const to = env.MAIL_TO.split(/[,、\s]+/).filter(Boolean);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'toyoko-mail-'));
+  try {
+    const file = path.join(dir, 'mail.txt');
+    fs.writeFileSync(file, buildMail(text, from, to));
+    const q = v => `"${v.replace(/[\\"]/g, '\\$&')}"`;
+    const config = [
+      `url = ${q(env.SMTP_URL || 'smtps://smtp.gmail.com:465')}`,
+      `user = ${q(`${from}:${env.MAIL_PASSWORD.replace(/\s/g, '')}`)}`,
+      `mail-from = ${q(from)}`, ...to.map(t => `mail-rcpt = ${q(t)}`),
+      `upload-file = ${q(file)}`, 'max-time = 40', 'silent',
+    ].join('\n');
+    const code = await new Promise((resolve, reject) => {
+      const p = spawn('curl', ['--disable', '--config', '-'], { stdio: ['pipe', 'ignore', 'ignore'] });
+      p.on('error', reject).on('close', resolve);
+      p.stdin.on('error', () => {}); // curl が先に終わったときは close の番号で分かる
+      p.stdin.end(config);
+    });
+    // 詳しい応答にはアドレスが入ることがあるので、公開されるログには番号だけを出す
+    if (code === 67) throw new Error('メールを送れません（ログインできません。MAIL_USER と MAIL_PASSWORD を確認してください）');
+    if (code !== 0) throw new Error(`メールを送れません（curl のエラー番号 ${code}）`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 // ---------- 1回分のチェック ----------
@@ -311,7 +352,9 @@ async function loadSheet() {
 }
 
 async function main() {
-  if (!DRY_RUN && !env.LINE_TOKEN) throw new Error('LINE_TOKEN が設定されていません');
+  for (const k of ['MAIL_USER', 'MAIL_PASSWORD', 'MAIL_TO']) {
+    if (!DRY_RUN && !env[k]?.trim()) throw new Error(`${k} が設定されていません`);
+  }
   if (!env.SHEET_CSV_FILE && !env.SHEET_ID) throw new Error('SHEET_ID が設定されていません');
   let state = newState();
   try { state = { ...state, ...JSON.parse(fs.readFileSync(STATE, 'utf8')) }; } catch { /* 初回は記録なし */ }
@@ -319,7 +362,7 @@ async function main() {
 
   if (TEST) { // 1回だけ調べ、結果を必ず送って終わる。本番の記録は変えない
     const { reports } = await runOnce(newState(), { loadSheet, check, send: async () => {} });
-    await sendLine(`🧪 東横イン空室監視 テスト\n\n${reports.join('\n\n') || '監視がONの行がありません'}`);
+    await sendMail(`🧪 東横イン空室監視 テスト\n\n${reports.join('\n\n') || '監視がONの行がありません'}`);
     return;
   }
 
@@ -328,7 +371,7 @@ async function main() {
     const startedAt = Date.now();
     let error = null;
     try {
-      const { count, lastError } = await runOnce(state, { loadSheet, check, send: sendLine });
+      const { count, lastError } = await runOnce(state, { loadSheet, check, send: sendMail });
       error = lastError;
       console.log(`[${nowText()}] 監視${count.rows}行 / 空室${count.hits}件 / 通知${count.sent}件 / エラー${count.errors}件`);
     } catch (e) { error = e; }
@@ -336,11 +379,11 @@ async function main() {
       if (error) {
         console.error(`[${nowText()}] エラー（${++state.fails}回連続）: ${error.message}`);
         if (state.fails >= ERROR_NOTIFY_AFTER && !state.failNotified) {
-          await sendLine(`⚠ 東横インの空室監視でエラーが続いています\n${error.message}`);
+          await sendMail(`⚠ 東横インの空室監視でエラーが続いています\n${error.message}`);
           state.failNotified = true;
         }
       } else {
-        if (state.failNotified) await sendLine('✅ 東横インの空室監視が復旧しました');
+        if (state.failNotified) await sendMail('✅ 東横インの空室監視が復旧しました');
         state.fails = 0;
         state.failNotified = false;
       }

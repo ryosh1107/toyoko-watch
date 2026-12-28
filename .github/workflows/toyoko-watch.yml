@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       test:
-        description: 'テスト（1回だけ調べて、結果をLINEに送って終了）'
+        description: 'テスト（1回だけ調べて、結果をメールで送って終了）'
         type: boolean
         default: true
 
@@ -39,7 +39,9 @@ jobs:
       - name: 空室をチェック
         run: node watch-toyoko.mjs
         env:
-          LINE_TOKEN: ${{ secrets.LINE_TOKEN }}
+          MAIL_USER: ${{ secrets.MAIL_USER }}
+          MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
           SHEET_ID: ${{ secrets.SHEET_ID }}
           TEST_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.test }}
           INTERVAL_SEC: '120'    # チェック間隔（秒）。60未満にはならない

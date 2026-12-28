@@ -1,7 +1,7 @@
 # 東横イン空室監視（toyoko-watch）
 
-スプレッドシートに書いた店舗・部屋の空室を約2分おきに調べ、空きが出たら LINE に知らせる。
-構成は Notion「監視システム」の型と同じ（GitHub Actions で約5時間半ループ ＋ LINE broadcast ＋ actions/cache）。
+スプレッドシートに書いた店舗・部屋の空室を約2分おきに調べ、空きが出たらメールで知らせる。
+構成は Notion「監視システム」の型と同じ（GitHub Actions で約5時間半ループ ＋ actions/cache）で、通知だけ LINE からメール（Gmail）に変えている。
 
 | ファイル | 役割 |
 | --- | --- |
@@ -13,12 +13,14 @@
 
 1. **スプレッドシートを共有**：「東横イン空室監視リスト」→ 共有 →「リンクを知っている全員」を「閲覧者」にする。
    URLを知っている人は中身を見られるので、メモ欄に個人情報を書かない。
-2. **LINE**：LINE Developers で Messaging API のチャネルを用意し、チャネルアクセストークンを発行して、自分のLINEで友だち追加する（以前の公式アカウントの流用も可。友だち全員に届く）。
+2. **Gmail**：送信に使う Google アカウントで2段階認証をオンにし、[アプリパスワード](https://myaccount.google.com/apppasswords)を発行する。
 3. **GitHub**：公開リポジトリ `toyoko-watch` を作り、このフォルダのファイルを入れる（`.github` フォルダも必ず入れる）。
-4. **Secrets**：リポジトリの Settings → Secrets and variables → Actions に2つ登録する。
-   - `LINE_TOKEN`：手順2のトークン
+4. **Secrets**：リポジトリの Settings → Secrets and variables → Actions に4つ登録する。
+   - `MAIL_USER`：送信に使う Gmail アドレス
+   - `MAIL_PASSWORD`：手順2のアプリパスワード（ふだんのパスワードではない）
+   - `MAIL_TO`：通知を受け取るアドレス。カンマ区切りで複数可（受け取った人どうしのアドレスは見える）
    - `SHEET_ID`：シートのURLの `/d/` と `/edit` の間の文字列
-5. **テスト**：シートの行を ON にし、Actions → Toyoko watch → Run workflow（test にチェック）→ LINE に結果が届く。
+5. **テスト**：シートの行を ON にし、Actions → Toyoko watch → Run workflow（test にチェック）→ メールで結果が届く。迷惑メールに入っていないかも見る。
 6. **本番**：Run workflow で **test のチェックを外して**実行する。以後は30分おきの schedule が、止まっていたら再開する。
 
 schedule の遅れが気になるときは、Notion の型どおり cron-job.org からも起動する。
@@ -35,7 +37,7 @@ schedule の遅れが気になるときは、Notion の型どおり cron-job.org
 | 部屋数・泊数 | 空欄は1。連泊は、同じ部屋タイプが全日空いているときだけ通知 |
 | チェックイン | `2027/01/17` の形 |
 
-変更は次のチェックから反映される。書き間違いは LINE で1回知らせる。
+変更は次のチェックから反映される。書き間違いはメールで1回知らせる。
 
 ## 通知の決まり
 
@@ -50,6 +52,6 @@ schedule の遅れが気になるときは、Notion の型どおり cron-job.org
 - 東横インの robots.txt が自動アクセスを断っているページ（予約画面 `/search/result/room_plan/` など）は読まず、店舗ページのカレンダーが使う問い合わせ先だけを使う。公開された仕様ではないので、予告なく変わることがある
 - チェック間隔は `toyoko-watch.yml` の `INTERVAL_SEC`。60秒より短くはならない
 - 公開リポジトリのログには件数だけを出し、店舗名や日付は出さない
-- LINE の無料プランは月の送信数に上限がある
+- Gmail の送信は1日約500通まで。メールが送れないときは通知できないので、Actions の記録で確かめる
 - 60日間コミットがないと GitHub が schedule を止める（メールのリンクで再開）
-- 終わったら：Actions の Toyoko watch を Disable workflow、シートの共有を戻す
+- 終わったら：Actions の Toyoko watch を Disable workflow、シートの共有を戻す、アプリパスワードを削除する
