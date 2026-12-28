@@ -1,0 +1,53 @@
+name: Toyoko watch
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'   # 監視が止まっていたら再開する
+  workflow_dispatch:
+    inputs:
+      test:
+        description: 'テスト（1回だけ調べて、結果をLINEに送って終了）'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# 同時に2つ動かさない（テスト実行は別枠）
+concurrency:
+  group: toyoko-watch-${{ (github.event_name == 'workflow_dispatch' && inputs.test) && 'test' || 'loop' }}
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 通知済みの記録を復元
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: toyoko-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: toyoko-state-
+
+      - name: 空室をチェック
+        run: node watch-toyoko.mjs
+        env:
+          LINE_TOKEN: ${{ secrets.LINE_TOKEN }}
+          SHEET_ID: ${{ secrets.SHEET_ID }}
+          TEST_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.test }}
+          INTERVAL_SEC: '120'    # チェック間隔（秒）。60未満にはならない
+          LOOP_MINUTES: '330'    # 1回の実行で動き続ける時間（分）
+
+      - name: 通知済みの記録を保存
+        if: always() && !(github.event_name == 'workflow_dispatch' && inputs.test)
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: toyoko-state-${{ github.run_id }}-${{ github.run_attempt }}
