@@ -78,6 +78,28 @@ test('1行の誤りは一度だけ知らせ、他の行は監視を続ける', a
   assert.match(sent[0], /2行目/); assert.match(sent[1], /残り1室/);
 });
 
+test('記録：店舗名・日付・部屋タイプ・エラー文が読めず、鍵が違えば別の文字列になる', async () => {
+  const state = newState(), before = process.env.SHEET_ID;
+  try {
+    process.env.SHEET_ID = 'key-1';
+    const line = 'ON,札幌駅南口,シングル,禁煙,1,1,2027/01/17,1,';
+    await runOnce(state, {
+      today: '2027-01-01', send: async () => {},
+      loadSheet: async () => HEAD + line + '\r\nON,札幌駅北口,,禁煙,1,1,あした,1,\r\nON,なぞの店,,禁煙,1,1,2027/01/18,1,',
+      check: async w => {
+        if (w.hotel === 'なぞの店') throw new SheetError('店舗名「なぞの店」が見つかりません');
+        return { hotel: { name: '東横INN札幌駅南口', hotelCode: '00059' }, vacant: [{ id: 'SK', name: 'シングル', smoking: false, general: 1, member: 1 }] };
+      },
+    });
+    assert.deepEqual([state.active, state.notified, state.rowErrors].map(o => Object.keys(o).length), [2, 1, 2]);
+    const keys = [...Object.keys(state.active), ...Object.entries(state.notified).flatMap(([k, v]) => [k, ...Object.keys(v)]), ...Object.keys(state.rowErrors)];
+    assert.ok(keys.every(k => /^[0-9a-f]{64}$/.test(k)), JSON.stringify(state));
+    const key = watch(line).key;
+    process.env.SHEET_ID = 'key-2';
+    assert.notEqual(watch(line).key, key);
+  } finally { if (before === undefined) delete process.env.SHEET_ID; else process.env.SHEET_ID = before; }
+});
+
 test('予約リンク', () => {
   assert.match(bookingUrl('00059', watch('ON,A,,禁煙,2,1,2027/01/31,1,')), /hotel=00059&start=2027-01-31&end=2027-02-01&room=1&people=2&smoking=noSmoking/);
 });

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
 const SITE = 'https://www.toyoko-inn.com';
@@ -23,6 +23,9 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const norm = s => String(s ?? '').normalize('NFKC').replace(/\s+/g, '').toLowerCase();
 export const todayJst = (t = Date.now()) => new Date(t + 9 * 3600e3).toISOString().slice(0, 10);
 export const addDays = (d, n) => new Date(Date.parse(d + 'T00:00:00Z') + n * 86400e3).toISOString().slice(0, 10);
+// 記録（state.json）は公開リポジトリのキャッシュに入り、他人に読まれることがある。
+// 店舗名や日付が分からないよう、SHEET_ID を鍵にして元に戻せない文字列に変えてから使う
+export const hide = s => createHmac('sha256', env.SHEET_ID || 'local').update(s).digest('hex');
 const nowText = () => new Date().toLocaleTimeString('ja-JP', { timeZone: 'Asia/Tokyo' });
 
 // 書き間違いなど、シートを直せば解決するエラー（すぐ1回だけ知らせる）
@@ -84,7 +87,7 @@ export function toWatch(row) {
     types: row.get('部屋タイプ').split(/[,、，\n]/).map(norm).filter(Boolean),
     people: int('人数', 9), rooms: int('部屋数', 9), nights: int('泊数', 30),
   };
-  w.key = JSON.stringify([norm(hotel), w.types, smoking, w.people, w.rooms, checkin, w.nights]);
+  w.key = hide(JSON.stringify([norm(hotel), w.types, smoking, w.people, w.rooms, checkin, w.nights]));
   return w;
 }
 
@@ -308,21 +311,22 @@ export async function runOnce(state, { loadSheet, check, send, today = todayJst(
       count.hits += vacant.length;
       reports.push(`■ ${hotel.name}\n${condText(w)}\n${vacant.length ? vacant.map(v => roomText(v, w)).join('\n') : '・空室なし'}`);
 
-      const done = (state.notified[w.key] ??= {}); // 部屋タイプID → 満室が続いた回数
+      const done = (state.notified[w.key] ??= {}); // 部屋タイプ → 満室が続いた回数
+      const roomKey = v => hide(`${w.key}|${v.id}`);
       for (const id of Object.keys(done)) {
-        if (vacant.some(v => v.id === id)) done[id] = 0;
+        if (vacant.some(v => roomKey(v) === id)) done[id] = 0;
         else if (++done[id] >= CLEAR_AFTER) delete done[id];
       }
-      const fresh = vacant.filter(v => !(v.id in done));
+      const fresh = vacant.filter(v => !(roomKey(v) in done));
       if (fresh.length) {
         await send(vacancyMessage(hotel, w, fresh));
-        for (const v of fresh) done[v.id] = 0;
+        for (const v of fresh) done[roomKey(v)] = 0;
         count.sent++;
       }
     } catch (e) {
       count.errors++;
       if (e instanceof SheetError) {
-        const k = `${w?.key ?? row.line}|${e.message}`;
+        const k = hide(`${w?.key ?? row.line}|${e.message}`);
         errorsNow.add(k);
         reports.push(`■ ${row.line}行目\n・⚠ ${e.message}`);
         if (!state.rowErrors[k]) {
