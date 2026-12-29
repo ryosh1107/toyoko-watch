@@ -21,9 +21,9 @@
    - `MAIL_TO`：通知を受け取るアドレス。カンマ区切りで複数可（受け取った人どうしのアドレスは見える）
    - `SHEET_ID`：シートのURLの `/d/` と `/edit` の間の文字列
 5. **テスト**：シートの行を ON にし、Actions → Toyoko watch → Run workflow（test にチェック）→ メールで結果が届く。迷惑メールに入っていないかも見る。
-6. **本番**：Run workflow で **test のチェックを外して**実行する。以後は30分おきの schedule が、止まっていたら再開する。
+6. **本番**：Run workflow で **test のチェックを外して**実行する。以後は約5時間半ごとに、終わった実行が次の実行を自分で起動する。30分おきの schedule は予備（何時間も遅れることがある）。
 
-schedule の遅れが気になるときは、Notion の型どおり cron-job.org からも起動する。
+止めるときは、Actions の Toyoko watch を Disable workflow にしてから、動いている実行を Cancel workflow する（キャンセルした実行は次を起動しないが、schedule が再開することがあるため）。
 
 ## シートの書き方
 

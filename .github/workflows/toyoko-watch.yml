@@ -2,13 +2,17 @@ name: Toyoko watch
 
 on:
   schedule:
-    - cron: '*/30 * * * *'   # 監視が止まっていたら再開する
+    - cron: '*/30 * * * *'   # 予備。ふだんは下の next が次を起動する（schedule は何時間も遅れることがある）
   workflow_dispatch:
     inputs:
       test:
         description: 'テスト（1回だけ調べて、結果をメールで送って終了）'
         type: boolean
         default: true
+      minutes:
+        description: '動かし続ける時間（分）。ふだんは330のまま'
+        type: number
+        default: 330
 
 permissions:
   contents: read
@@ -45,7 +49,7 @@ jobs:
           SHEET_ID: ${{ secrets.SHEET_ID }}
           TEST_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.test }}
           INTERVAL_SEC: '120'    # チェック間隔（秒）。60未満にはならない
-          LOOP_MINUTES: '330'    # 1回の実行で動き続ける時間（分）
+          LOOP_MINUTES: ${{ inputs.minutes || 330 }}   # 1回の実行で動き続ける時間（分）
 
       - name: 通知済みの記録を保存
         if: always() && !(github.event_name == 'workflow_dispatch' && inputs.test)
@@ -53,3 +57,24 @@ jobs:
         with:
           path: state
           key: toyoko-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+  # 監視が予定どおり終わったら、次の実行を起動する。失敗・キャンセル・テストのときは起動しない。
+  # 起動の権限（actions: write）は、このジョブだけに与える
+  next:
+    needs: watch
+    if: needs.watch.result == 'success' && !(github.event_name == 'workflow_dispatch' && inputs.test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: 次の実行を起動
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for i in 1 2 3; do
+            gh workflow run toyoko-watch.yml --ref main -f test=false && exit 0
+            sleep 20
+          done
+          exit 1
