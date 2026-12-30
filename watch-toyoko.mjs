@@ -508,7 +508,7 @@ export async function loadUrlSheet() {
   if (env.URL_SHEET_CSV_FILE) return fs.readFileSync(env.URL_SHEET_CSV_FILE, 'utf8');
   if (!env.SHEET_ID || !URL_SHEET_NAME) return null;
   const r = await fetch(
-    `https://docs.google.com/spreadsheets/d/${env.SHEET_ID}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(URL_SHEET_NAME)}`,
+    `https://docs.google.com/spreadsheets/d/${env.SHEET_ID}/gviz/tq?tqx=out:csv&headers=1&sheet=${encodeURIComponent(URL_SHEET_NAME)}`,
     { signal: AbortSignal.timeout(20000) },
   );
   if (!r.ok || !(r.headers.get('content-type') || '').includes('text/csv')) {

@@ -61,6 +61,7 @@ async function run({ csv = () => '', urlCsv = null, site = () => [], cycles = 1,
   globalThis.fetch = async url => {
     url = String(url);
     if (url.includes('docs.google.com') && url.includes('/gviz/tq')) {
+      assert.ok(url.includes('headers=1'), `headers=1 が必要: ${url}`);
       if (!urlCsv) {
         // タブ未作成のとき Google Sheets は1枚目のタブを返す挙動を再現
         return lastMain === null ? new Response('<html>', { status: 401, headers: { 'content-type': 'text/html' } })
