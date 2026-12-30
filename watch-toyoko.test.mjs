@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
-import { parseSheet, toWatch, parseToyokoUrl, parseUrlSheet, toUrlWatch, jpName, typeMatches, findVacant, runOnce, newState, SheetError, bookingUrl, buildMail, sendMail } from './watch-toyoko.mjs';
+import { parseSheet, toWatch, parseToyokoUrl, parseUrlSheet, toUrlWatch, jpName, typeMatches, findVacant, runOnce, newState, SheetError, bookingUrl, buildMail, sendMail, sendLine } from './watch-toyoko.mjs';
 
 const HEAD = '監視,店舗名,部屋タイプ,禁煙・喫煙,人数,部屋数,チェックイン,泊数,メモ\r\n';
 const watch = line => toWatch(parseSheet(HEAD + line)[0]);
@@ -47,39 +47,46 @@ test('空室判定：連泊は全日、禁煙・喫煙、会員のみ', () => {
   assert.equal(findVacant(rooms, watch('ON,A,シングル,禁煙,1,1,2027/01/17,3,')).length, 0, 'データのない日は空室扱いしない');
 });
 
-test('通知：開始確認、重複なし、満室が2回続いた後は再通知、送信失敗は再送', async () => {
-  const state = newState(), sent = [];
+test('通知：空室時のみ送信し、重複なし・満室2回後に再通知・失敗は再送・状態はシートへ記録', async () => {
+  const state = newState(), sent = [], written = [];
   let vacant = [], fail = false, sheet = HEAD + 'ON,A,,禁煙,1,1,2027/01/17,1,';
   const v = { id: 'SK', name: 'シングル', smoking: false, general: 2, member: 2 };
   const go = (today = '2027-01-01') => runOnce(state, {
     today, loadSheet: async () => sheet, check: async () => ({ hotel: { name: '東横INN A', hotelCode: '00001' }, vacant }),
     send: async t => { if (fail) throw new Error('送信失敗'); sent.push(t); },
+    writeStatus: async u => { written.push(...u); },
   });
-  await go(); assert.equal(sent.length, 1); assert.match(sent[0], /✅ 監視を始めました：東横INN A/);
-  await go(); assert.equal(sent.length, 1, '満室のままでは開始確認を重複送信しない');
+  await go(); assert.equal(sent.length, 0, '満室では通知を送らない');
+  assert.match(written.at(-1).text, /✅ 監視中｜東横INN A/);
+  const beforeLen = written.length;
+  await go(); assert.equal(written.length, beforeLen, '状態が変わらなければシートへ再書き込みしない');
   vacant = [v]; fail = true;
   assert.ok((await go()).lastError); fail = false;
-  await go(); await go(); assert.equal(sent.length, 2);
-  assert.match(sent[1], /シングル（禁煙）最大2室/);
-  vacant = []; await go(); vacant = [v]; await go(); assert.equal(sent.length, 2, '一瞬消えただけでは再通知しない');
-  vacant = []; await go(); await go(); vacant = [v]; await go(); assert.equal(sent.length, 3);
-  sheet = sheet.replace('ON', 'OFF'); await go(); sheet = sheet.replace('OFF', 'ON'); await go(); assert.equal(sent.length, 4);
-  await go('2027-01-18'); await go('2027-01-18'); assert.equal(sent.length, 5); assert.match(sent[4], /終了/);
+  await go(); await go(); assert.equal(sent.length, 1);
+  assert.match(sent[0], /シングル（禁煙）最大2室/);
+  vacant = []; await go(); vacant = [v]; await go(); assert.equal(sent.length, 1, '一瞬消えただけでは再通知しない');
+  vacant = []; await go(); await go(); vacant = [v]; await go(); assert.equal(sent.length, 2);
+  sheet = sheet.replace('ON', 'OFF'); await go();
+  assert.equal(written.at(-1).text, '— 停止中');
+  sheet = sheet.replace('OFF', 'ON'); await go(); assert.equal(sent.length, 3);
+  await go('2027-01-18'); await go('2027-01-18'); assert.equal(sent.length, 3, '終了はシートのみ記載で通知しない');
+  assert.match(written.at(-1).text, /🏁 監視終了｜A/);
 });
 
-test('1行の誤りは一度だけ知らせ、他の行は監視を続ける', async () => {
-  const state = newState(), sent = [];
+test('1行の誤りはシート状態に記録し、他の行は監視を続ける', async () => {
+  const state = newState(), sent = [], written = [];
   const opt = {
-    today: '2027-01-01', send: async t => { sent.push(t); },
+    today: '2027-01-01', send: async t => { sent.push(t); }, writeStatus: async u => { written.push(...u); },
     loadSheet: async () => HEAD + 'ON,A,,禁煙,1,1,あした,1,\r\nON,B,,禁煙,1,1,2027/01/17,1,',
     check: async () => ({ hotel: { name: 'B', hotelCode: '00002' }, vacant: [{ id: 'S', name: 'シングル', smoking: false, general: 1, member: 1 }] }),
   };
   await runOnce(state, opt);
   const { reports } = await runOnce(state, opt);
   assert.match(reports[1], /予約はこちら\nhttps:.*hotel=00002&start=2027-01-17/, 'テストのメールにも予約リンクを付ける');
-  assert.match(sent[1], /予約はこちら\nhttps:.*hotel=00002&start=2027-01-17/);
-  assert.equal(sent.length, 2);
-  assert.match(sent[0], /2行目/); assert.match(sent[1], /残り1室/);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /残り1室/);
+  assert.ok(written.some(u => u.line === 2 && /⚠ 要確認/.test(u.text)));
+  assert.ok(written.some(u => u.line === 3 && /🏨 空室あり/.test(u.text)));
 });
 
 test('記録：店舗名・日付・部屋タイプ・エラー文が読めず、鍵が違えば別の文字列になる', async () => {
@@ -88,15 +95,21 @@ test('記録：店舗名・日付・部屋タイプ・エラー文が読めず�
     process.env.SHEET_ID = 'key-1';
     const line = 'ON,札幌駅南口,シングル,禁煙,1,1,2027/01/17,1,';
     await runOnce(state, {
-      today: '2027-01-01', send: async () => {},
+      today: '2027-01-01', send: async () => {}, writeStatus: async () => {},
       loadSheet: async () => HEAD + line + '\r\nON,札幌駅北口,,禁煙,1,1,あした,1,\r\nON,なぞの店,,禁煙,1,1,2027/01/18,1,',
       check: async w => {
         if (w.hotel === 'なぞの店') throw new SheetError('店舗名「なぞの店」が見つかりません');
         return { hotel: { name: '東横INN札幌駅南口', hotelCode: '00059' }, vacant: [{ id: 'SK', name: 'シングル', smoking: false, general: 1, member: 1 }] };
       },
     });
-    assert.deepEqual([state.active, state.notified, state.rowErrors].map(o => Object.keys(o).length), [1, 1, 2]);
-    const keys = [...Object.keys(state.active), ...Object.entries(state.notified).flatMap(([k, v]) => [k, ...Object.keys(v)]), ...Object.keys(state.rowErrors)];
+    assert.deepEqual([state.active, state.notified, state.rowErrors, state.sheetStatus].map(o => Object.keys(o).length), [1, 1, 2, 3]);
+    const keys = [
+      ...Object.keys(state.active),
+      ...Object.entries(state.notified).flatMap(([k, v]) => [k, ...Object.keys(v)]),
+      ...Object.keys(state.rowErrors),
+      ...Object.keys(state.sheetStatus),
+      ...Object.values(state.sheetStatus),
+    ];
     assert.ok(keys.every(k => /^[0-9a-f]{64}$/.test(k)), JSON.stringify(state));
     const key = watch(line).key;
     process.env.SHEET_ID = 'key-2';
@@ -208,8 +221,8 @@ test('URL監視タブ：最小列でも動き、他列で上書き・絞り込�
   assert.throws(() => parseUrlSheet('監視,リンク\nON,https://www.toyoko-inn.com/\n'), /「URL」の列が見つかりません/);
 });
 
-test('URL監視タブ：runOnce で監視リストと併用し、終了通知やエラー通知がタブ名付きで届く', async () => {
-  const state = newState(), sent = [];
+test('URL監視タブ：runOnce で監視リストと併用し、状態がシートへ記録され空室のみ通知する', async () => {
+  const state = newState(), sent = [], written = [];
   const urlHead = '監視,URL,部屋タイプ,メモ\n';
   let urlCsv = urlHead
     + 'ON,https://www.toyoko-inn.com/search/result/room_plan/?hotel=00059&start=2027-01-17&end=2027-01-18&room=1&people=1&smoking=noSmoking,シングル,\n'
@@ -221,15 +234,47 @@ test('URL監視タブ：runOnce で監視リストと併用し、終了通知や
     resolveHotelName: async code => (code === '00059' ? '東横INN札幌駅南口' : null),
     check: async w => ({ hotel: { name: '東横INN札幌駅南口', hotelCode: w.hotelCode }, vacant: [{ id: 'SK', name: 'シングル', smoking: false, general: 1, member: 1 }] }),
     send: async t => { sent.push(t); },
+    writeStatus: async u => { written.push(...u); },
   });
   await runOnce(state, opt());
-  assert.equal(sent.length, 2);
+  assert.equal(sent.length, 1);
   assert.match(sent[0], /東横INN札幌駅南口/);
-  assert.match(sent[1], /⚠ URL監視の3行目を確認してください/);
+  assert.ok(written.some(u => u.sheet === 'URL監視' && u.line === 3 && /⚠ 要確認/.test(u.text)));
 
-  // 翌日に終了通知が店舗名付きで届く
+  // 翌日に終了がシート状態へ記録され、余分な通知は送らない
   await runOnce(state, opt('2027-01-18'));
-  assert.equal(sent.length, 3);
-  assert.match(sent[2], /🏁 チェックイン日を過ぎたので監視を終了しました\n東横INN札幌駅南口/);
+  assert.equal(sent.length, 1);
+  assert.ok(written.some(u => u.sheet === 'URL監視' && u.line === 2 && /🏁 監視終了｜東横INN札幌駅南口/.test(u.text)));
 });
+
+test('LINE送信：push / multicast / broadcast 切替と認証エラー', async () => {
+  const realFetch = globalThis.fetch;
+  const saved = { tok: process.env.LINE_CHANNEL_ACCESS_TOKEN, uid: process.env.LINE_USER_ID };
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), auth: init.headers.Authorization, body: JSON.parse(init.body) });
+    return new Response('{}', { status: init.headers.Authorization.includes('bad') ? 401 : 200 });
+  };
+  try {
+    process.env.LINE_CHANNEL_ACCESS_TOKEN = 'tok-123';
+    process.env.LINE_USER_ID = 'U111';
+    await sendLine('テスト1');
+    process.env.LINE_USER_ID = 'U111, U222';
+    await sendLine('テスト2');
+    delete process.env.LINE_USER_ID;
+    await sendLine('テスト3');
+    assert.equal(calls[0].url, 'https://api.line.me/v2/bot/message/push');
+    assert.equal(calls[0].body.to, 'U111');
+    assert.equal(calls[1].url, 'https://api.line.me/v2/bot/message/multicast');
+    assert.deepEqual(calls[1].body.to, ['U111', 'U222']);
+    assert.equal(calls[2].url, 'https://api.line.me/v2/bot/message/broadcast');
+    process.env.LINE_CHANNEL_ACCESS_TOKEN = 'bad-tok';
+    await assert.rejects(sendLine('x'), /LINE_CHANNEL_ACCESS_TOKEN/);
+  } finally {
+    globalThis.fetch = realFetch;
+    if (saved.tok === undefined) delete process.env.LINE_CHANNEL_ACCESS_TOKEN; else process.env.LINE_CHANNEL_ACCESS_TOKEN = saved.tok;
+    if (saved.uid === undefined) delete process.env.LINE_USER_ID; else process.env.LINE_USER_ID = saved.uid;
+  }
+});
+
 
