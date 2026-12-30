@@ -144,7 +144,7 @@ test('A-05 日付の書き間違い', () => { for (const d of ['2027/02/30', '1/
 test('A-06 範囲外の人数・泊数', () => { for (const c of [',,0,1,2027/01/17,1', ',,10,1,2027/01/17,1', ',,1,1,2027/01/17,31']) assert.throws(() => watch(`ON,A${c},`), SheetError, c); });
 test('A-07 ONだけ選んだ行ではメールを送らない', async () => {
   const r = await run({ csv: () => 'ON,,,,,,,,\n' + ROW, site: () => single(0), cycles: 10 });
-  assert.deepEqual(r.mails.map(m => m.text), []);
+  assert.deepEqual(r.mails.filter(m => m.subject.startsWith('⚠')).map(m => m.text), []);
 });
 test('A-07 店舗名かチェックインだけ空のままなら、5回続いたときに1回だけ知らせる', async () => {
   for (const row of [ROW.replace('札幌駅南口', ''), ROW.replace('2027/01/17', '')]) {
@@ -180,7 +180,11 @@ test('B-06 複数指定で片方だけ空室', async () => {
 });
 
 // ---------- C. 空室の判定 ----------
-const none = async o => assert.equal((await run({ csv: () => ROW, cycles: 2, ...o })).mails.length, 0);
+const none = async o => {
+  const r = await run({ csv: () => ROW, cycles: 2, ...o });
+  assert.equal(vacancy(r).length, 0);
+  assert.equal(r.mails.filter(m => m.subject.startsWith('✅ 監視を始めました')).length, 1);
+};
 test('C-01 すべて満室', () => none({ site: () => single(0) }));
 test('C-02 喫煙だけ空室', () => none({ site: () => [room('SK', 'Single', 0), room('S', 'Single', 5, { smoking: true })] }));
 test('C-03 連泊の途中だけ満室', () => none({ csv: () => ROW.replace('17,1,', '17,3,'), site: () => single(d => (d === '2027-01-18' ? 0 : 4)) }));
@@ -221,7 +225,7 @@ const BAD = ROW.replace('2027/01/17', 'あした');
 const down = () => { throw new Error('つながりません'); };
 test('E-01 書き間違いは1回、直してまた間違えたらもう1回', async () => {
   const r = await run({ cycles: 6, csv: i => (i === 3 ? ROW : BAD), site: () => single(0) });
-  assert.deepEqual(r.mails.map(m => m.subject), Array(2).fill('⚠ 監視リストの2行目を確認してください'));
+  assert.deepEqual(r.mails.filter(m => m.subject.startsWith('⚠')).map(m => m.subject), Array(2).fill('⚠ 監視リストの2行目を確認してください'));
 });
 test('E-02 真ん中の行だけ書き間違い', async () => {
   const r = await run({ csv: () => ROW + BAD + ROW.replace('札幌駅南口', '函館駅前'), site: () => single(1) });
@@ -234,7 +238,10 @@ test('E-03 通信エラーは3回目に1通だけ', async () => {
 });
 test('E-04 復旧は1通だけ', async () => {
   const r = await run({ csv: () => ROW, cycles: 6, site: i => (i < 3 ? down() : single(0)) });
-  assert.deepEqual(r.mails.map(m => m.subject), ['⚠ 東横インの空室監視でエラーが続いています', '✅ 東横インの空室監視が復旧しました']);
+  assert.deepEqual(
+    r.mails.filter(m => !m.subject.startsWith('✅ 監視を始めました')).map(m => m.subject),
+    ['⚠ 東横インの空室監視でエラーが続いています', '✅ 東横インの空室監視が復旧しました'],
+  );
 });
 test('E-05 エラー中の間隔', async () => {
   const r = await run({ csv: () => ROW, cycles: 8, site: i => (i < 5 ? down() : single(0)) });
@@ -254,7 +261,9 @@ test('E-07 対象外の日付があっても、ほかの行は2分おきのま�
   const far = ROW.replace('札幌駅南口', '函館駅前').replace('2027/01/17', '2028/12/01');
   const r = await run({ csv: () => far + ROW, cycles: 6, site: (i, from) => (from > '2028' ? [] : single(i >= 4 ? 1 : 0)) });
   assert.deepEqual(r.gaps, [120, 120, 120, 120, 120]);
-  assert.equal(r.mails.length, 2); assert.match(r.mails[0].subject, /2行目/); assert.equal(vacancy(r).length, 1);
+  assert.equal(r.mails.filter(m => m.subject.startsWith('⚠')).length, 1);
+  assert.match(r.mails.find(m => m.subject.startsWith('⚠')).subject, /2行目/);
+  assert.equal(vacancy(r).length, 1);
 });
 test('E-08 シートの共有が切れる', async () => {
   const r = await run({ csv: () => null, cycles: 3 });
@@ -270,7 +279,7 @@ const at = s => Date.parse(s + '+09:00');
 test('F-01 チェックイン当日は続ける', () => count(1, { start: at('2027-01-17T20:00:00'), site: () => single(1) }));
 test('F-02 翌日に終了を1通', async () => {
   const r = await run({ start: at('2027-01-17T23:55:00'), csv: () => ROW, cycles: 8, site: i => single(i >= 4 ? 5 : 0) });
-  assert.deepEqual(r.mails.map(m => m.subject), ['🏁 チェックイン日を過ぎたので監視を終了しました']);
+  assert.deepEqual(r.mails.map(m => m.subject), ['✅ 監視を始めました：東横INN札幌駅南口 1/17(日)', '🏁 チェックイン日を過ぎたので監視を終了しました']);
 });
 test('F-03 はじめから過ぎた日付', async () => {
   const r = await run({ csv: () => ROW.replace('2027/01/17', '2026/12/17'), cycles: 4 });
@@ -358,8 +367,8 @@ test('I-07 URL監視も重複防止・満室2回で再通知・翌日終了が�
   const r = await run({ urlCsv: () => URL_ROW, cycles: 5, site: seq(3, 0, 0, 3) });
   assert.equal(vacancy(r).length, 2);
   const end = await run({ start: at('2027-01-17T23:55:00'), urlCsv: () => URL_ROW, cycles: 8, site: i => single(i >= 4 ? 5 : 0) });
-  assert.deepEqual(end.mails.map(m => m.subject), ['🏁 チェックイン日を過ぎたので監視を終了しました']);
-  assert.match(end.mails[0].text, /東横INN札幌駅南口/);
+  assert.deepEqual(end.mails.map(m => m.subject), ['✅ 監視を始めました：東横INN札幌駅南口 1/17(日)', '🏁 チェックイン日を過ぎたので監視を終了しました']);
+  assert.match(end.mails[1].text, /東横INN札幌駅南口/);
 });
 test('I-08 URL監視のログや記録にURL・店舗コード・店舗名・日付が出ない', async () => {
   const r = await run({ urlCsv: () => URL_ROW + 'ON,https://example.com/secret-hotel,,,,,,,\n', site: () => single(1), cycles: 2 });
@@ -368,4 +377,37 @@ test('I-08 URL監視のログや記録にURL・店舗コード・店舗名・日
   assert.ok(r.state.length > 100);
   assert.doesNotMatch(r.state, URL_SECRET);
 });
+
+// ---------- J. 監視開始の確認メール ----------
+test('J-01 満室で行をONにすると開始確認メールが1通だけ届く', async () => {
+  const r = await run({ urlCsv: () => URL_ROW, site: () => single(0), cycles: 4 });
+  assert.equal(r.mails.length, 1);
+  assert.equal(r.mails[0].subject, '✅ 監視を始めました：東横INN札幌駅南口 1/17(日)');
+  assert.match(r.mails[0].text, /部屋タイプ：指定なし（すべての部屋）/);
+});
+test('J-02 初回から空室があるときは空室メールだけ届き開始確認は送らない', async () => {
+  const r = await run({ urlCsv: () => URL_ROW, site: () => single(2), cycles: 3 });
+  assert.equal(r.mails.length, 1);
+  assert.match(r.mails[0].subject, /^🏨 空室あり/);
+});
+test('J-03 URLにroomType指定がありシートの部屋タイプが空のときは開始メールに注意書きが入る', async () => {
+  const row = `ON,${URL_PLAN}&roomType=20,,,,,,,\n`;
+  const r = await run({ urlCsv: () => row, site: () => single(0), cycles: 1 });
+  assert.match(r.mails[0].text, /URL内の部屋タイプ・プラン指定は反映されない/);
+  const withCol = `ON,${URL_PLAN}&roomType=20,シングル,,,,,,\n`;
+  const r2 = await run({ urlCsv: () => withCol, site: () => single(0), cycles: 1 });
+  assert.doesNotMatch(r2.mails[0].text, /URL内の部屋タイプ・プラン指定は反映されない/);
+  assert.match(r2.mails[0].text, /部屋タイプ：シングル/);
+});
+test('J-04 無効URLや存在しない店舗では開始確認を送らずエラーだけ送る', async () => {
+  const bad = 'ON,https://www.toyoko-inn.com/search/result/room_plan/?hotel=99999&start=2027-01-17&end=2027-01-18,,,,,,,\n';
+  const r = await run({ urlCsv: () => bad, site: () => single(0), cycles: 2 });
+  assert.equal(r.mails.length, 1);
+  assert.match(r.mails[0].subject, /^⚠ URL監視の2行目/);
+});
+test('J-05 OFFにしてONに戻すと再度開始確認が届く', async () => {
+  const r = await run({ urlCsv: i => (i === 1 ? URL_ROW.replace('ON', 'OFF') : URL_ROW), site: () => single(0), cycles: 3 });
+  assert.equal(r.mails.filter(m => m.subject.startsWith('✅ 監視を始めました')).length, 2);
+});
+
 

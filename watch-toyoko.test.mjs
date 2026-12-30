@@ -47,7 +47,7 @@ test('空室判定：連泊は全日、禁煙・喫煙、会員のみ', () => {
   assert.equal(findVacant(rooms, watch('ON,A,シングル,禁煙,1,1,2027/01/17,3,')).length, 0, 'データのない日は空室扱いしない');
 });
 
-test('通知：重複なし、満室が2回続いた後は再通知、送信失敗は再送', async () => {
+test('通知：開始確認、重複なし、満室が2回続いた後は再通知、送信失敗は再送', async () => {
   const state = newState(), sent = [];
   let vacant = [], fail = false, sheet = HEAD + 'ON,A,,禁煙,1,1,2027/01/17,1,';
   const v = { id: 'SK', name: 'シングル', smoking: false, general: 2, member: 2 };
@@ -55,15 +55,16 @@ test('通知：重複なし、満室が2回続いた後は再通知、送信失�
     today, loadSheet: async () => sheet, check: async () => ({ hotel: { name: '東横INN A', hotelCode: '00001' }, vacant }),
     send: async t => { if (fail) throw new Error('送信失敗'); sent.push(t); },
   });
-  await go(); assert.equal(sent.length, 0);
+  await go(); assert.equal(sent.length, 1); assert.match(sent[0], /✅ 監視を始めました：東横INN A/);
+  await go(); assert.equal(sent.length, 1, '満室のままでは開始確認を重複送信しない');
   vacant = [v]; fail = true;
   assert.ok((await go()).lastError); fail = false;
-  await go(); await go(); assert.equal(sent.length, 1);
-  assert.match(sent[0], /シングル（禁煙）最大2室/);
-  vacant = []; await go(); vacant = [v]; await go(); assert.equal(sent.length, 1, '一瞬消えただけでは再通知しない');
-  vacant = []; await go(); await go(); vacant = [v]; await go(); assert.equal(sent.length, 2);
-  sheet = sheet.replace('ON', 'OFF'); await go(); sheet = sheet.replace('OFF', 'ON'); await go(); assert.equal(sent.length, 3);
-  await go('2027-01-18'); await go('2027-01-18'); assert.equal(sent.length, 4); assert.match(sent[3], /終了/);
+  await go(); await go(); assert.equal(sent.length, 2);
+  assert.match(sent[1], /シングル（禁煙）最大2室/);
+  vacant = []; await go(); vacant = [v]; await go(); assert.equal(sent.length, 2, '一瞬消えただけでは再通知しない');
+  vacant = []; await go(); await go(); vacant = [v]; await go(); assert.equal(sent.length, 3);
+  sheet = sheet.replace('ON', 'OFF'); await go(); sheet = sheet.replace('OFF', 'ON'); await go(); assert.equal(sent.length, 4);
+  await go('2027-01-18'); await go('2027-01-18'); assert.equal(sent.length, 5); assert.match(sent[4], /終了/);
 });
 
 test('1行の誤りは一度だけ知らせ、他の行は監視を続ける', async () => {
@@ -94,7 +95,7 @@ test('記録：店舗名・日付・部屋タイプ・エラー文が読めず�
         return { hotel: { name: '東横INN札幌駅南口', hotelCode: '00059' }, vacant: [{ id: 'SK', name: 'シングル', smoking: false, general: 1, member: 1 }] };
       },
     });
-    assert.deepEqual([state.active, state.notified, state.rowErrors].map(o => Object.keys(o).length), [2, 1, 2]);
+    assert.deepEqual([state.active, state.notified, state.rowErrors].map(o => Object.keys(o).length), [1, 1, 2]);
     const keys = [...Object.keys(state.active), ...Object.entries(state.notified).flatMap(([k, v]) => [k, ...Object.keys(v)]), ...Object.keys(state.rowErrors)];
     assert.ok(keys.every(k => /^[0-9a-f]{64}$/.test(k)), JSON.stringify(state));
     const key = watch(line).key;
@@ -164,15 +165,15 @@ test('メール送信：模擬サーバーに届き、ログイン失敗はエ�
 test('URL解析：予約画面・検索結果・店舗ページから条件を取り出す', () => {
   assert.deepEqual(
     parseToyokoUrl('https://www.toyoko-inn.com/search/result/room_plan/?hotel=00059&start=2027-01-17&end=2027-01-19&room=2&people=2&smoking=noSmoking&tab=roomType'),
-    { hotelCode: '00059', checkin: '2027-01-17', nights: 2, people: 2, rooms: 2, smoking: 'noSmoking' },
+    { hotelCode: '00059', checkin: '2027-01-17', nights: 2, people: 2, rooms: 2, smoking: 'noSmoking', hasUrlRoomFilter: false },
   );
   assert.deepEqual(
-    parseToyokoUrl('https://www.toyoko-inn.com/search/result/?hotel=59&start=2027-01-17'),
-    { hotelCode: '00059', checkin: '2027-01-17', nights: 1, people: null, rooms: null, smoking: null },
+    parseToyokoUrl('https://www.toyoko-inn.com/search/result/?hotel=59&start=2027-01-17&roomType=20'),
+    { hotelCode: '00059', checkin: '2027-01-17', nights: 1, people: null, rooms: null, smoking: null, hasUrlRoomFilter: true },
   );
   assert.deepEqual(
     parseToyokoUrl('https://www.toyoko-inn.com/en/search/detail/00269/recommend/'),
-    { hotelCode: '00269', checkin: null, nights: null, people: null, rooms: null, smoking: null },
+    { hotelCode: '00269', checkin: null, nights: null, people: null, rooms: null, smoking: null, hasUrlRoomFilter: false },
   );
   for (const bad of [
     'not-a-url',

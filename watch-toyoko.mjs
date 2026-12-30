@@ -149,11 +149,13 @@ export function parseToyokoUrl(raw) {
   const peopleRaw = (u.searchParams.get('people') || '').trim();
   const roomRaw = (u.searchParams.get('room') || '').trim();
   const smokingRaw = (u.searchParams.get('smoking') || u.searchParams.get('smokingType') || '').trim();
+  const hasUrlRoomFilter = Boolean((u.searchParams.get('roomType') || u.searchParams.get('plan') || '').trim());
   return {
     hotelCode, checkin, nights,
     people: peopleRaw ? parseIntRange(peopleRaw, 'URLの人数', 9) : null,
     rooms: roomRaw ? parseIntRange(roomRaw, 'URLの部屋数', 9) : null,
     smoking: smokingRaw ? parseSmoking(smokingRaw, 'URLの禁煙・喫煙') : null,
+    hasUrlRoomFilter,
   };
 }
 
@@ -192,7 +194,10 @@ export function toUrlWatch(row) {
   const rooms = row.get('部屋数') ? parseIntRange(row.get('部屋数'), '部屋数', 9) : (parsed.rooms ?? 1);
   const smoking = row.get('禁煙・喫煙') ? parseSmoking(row.get('禁煙・喫煙')) : (parsed.smoking ?? 'all');
   const types = row.get('部屋タイプ').split(/[,、，\n]/).map(norm).filter(Boolean);
-  const w = { hotel: null, hotelCode: parsed.hotelCode, checkin, smoking, types, people, rooms, nights };
+  const w = {
+    hotel: null, hotelCode: parsed.hotelCode, checkin, smoking, types, people, rooms, nights,
+    hasUrlRoomFilter: parsed.hasUrlRoomFilter && !types.length,
+  };
   w.key = hide(JSON.stringify(['url', parsed.hotelCode, w.types, smoking, w.people, w.rooms, checkin, w.nights]));
   return w;
 }
@@ -363,6 +368,13 @@ export const vacancyMessage = (hotel, w, vacant) => [
   ...(w.rooms > 1 ? ['※同じ部屋タイプで希望の室数がそろうかは予約画面で確認してください', ''] : []),
   '予約はこちら', bookingUrl(hotel.hotelCode, w),
 ].join('\n');
+export const startMessage = (hotel, w) => [
+  `✅ 監視を始めました：${hotel.name} ${md(w.checkin)}`, '', condText(w),
+  `部屋タイプ：${w.types.length ? w.types.join('、') : '指定なし（すべての部屋）'}`, '',
+  '現在は満室です。空きが出たらすぐにお知らせします。',
+  ...(w.hasUrlRoomFilter ? ['※URL内の部屋タイプ・プラン指定は反映されないため、絞りたい場合はシートの「部屋タイプ」列にご記入ください'] : []),
+  '条件が違う場合はスプレッドシートを直してください。',
+].join('\n');
 
 const b64 = t => Buffer.from(t, 'utf8').toString('base64');
 
@@ -452,7 +464,7 @@ export async function runOnce(state, { loadSheet, loadUrlSheet, check, send, res
         continue;
       }
       count.rows++;
-      state.active[w.key] = true;
+      const isNew = !state.active[w.key];
       const { hotel, vacant } = await check(w, cache);
       count.hits += vacant.length;
       reports.push(`■ ${hotel.name}\n${condText(w)}\n${vacant.length ? `${vacant.map(v => roomText(v, w)).join('\n')}\n予約はこちら\n${bookingUrl(hotel.hotelCode, w)}` : '・空室なし'}`);
@@ -468,7 +480,11 @@ export async function runOnce(state, { loadSheet, loadUrlSheet, check, send, res
         await send(vacancyMessage(hotel, w, fresh));
         for (const v of fresh) done[roomKey(v)] = 0;
         count.sent++;
+      } else if (isNew) {
+        await send(startMessage(hotel, w));
+        count.sent++;
       }
+      state.active[w.key] = true;
     } catch (e) {
       count.errors++;
       const sheetName = row.sheet || '監視リスト';
