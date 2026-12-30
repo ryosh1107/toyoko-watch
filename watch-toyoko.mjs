@@ -368,13 +368,24 @@ export const vacancyMessage = (hotel, w, vacant) => [
   ...(w.rooms > 1 ? ['※同じ部屋タイプで希望の室数がそろうかは予約画面で確認してください', ''] : []),
   '予約はこちら', bookingUrl(hotel.hotelCode, w),
 ].join('\n');
-export const startMessage = (hotel, w) => [
-  `✅ 監視を始めました：${hotel.name} ${md(w.checkin)}`, '', condText(w),
-  `部屋タイプ：${w.types.length ? w.types.join('、') : '指定なし（すべての部屋）'}`, '',
-  '現在は満室です。空きが出たらすぐにお知らせします。',
-  ...(w.hasUrlRoomFilter ? ['※URL内の部屋タイプ・プラン指定は反映されないため、絞りたい場合はシートの「部屋タイプ」列にご記入ください'] : []),
-  '条件が違う場合はスプレッドシートを直してください。',
-].join('\n');
+
+const nowStampJst = (t = Date.now()) => {
+  const d = new Date(t + 9 * 3600e3);
+  return `${d.getUTCMonth() + 1}/${d.getUTCDate()} ${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
+};
+const typeSummary = w => (w.types.length ? w.types.join('・') : '全部屋');
+const watchStatusText = (hotel, w, vacant) => {
+  if (vacant.length) {
+    const rooms = vacant.slice(0, 3).map(v => {
+      const memberOnly = v.general < w.rooms;
+      const n = memberOnly ? v.member : v.general;
+      return `${v.name}${n === 1 ? '残1' : `最大${n}`}${memberOnly ? '会員' : ''}`;
+    }).join('／') + (vacant.length > 3 ? ` 他${vacant.length - 3}件` : '');
+    return `🏨 空室あり｜${hotel.name} ${condText(w)}（${rooms}）`;
+  }
+  const filterNote = w.hasUrlRoomFilter ? ' ※URL部屋指定は無効→部屋タイプ列へ' : '';
+  return `✅ 監視中｜${hotel.name} ${condText(w)}（${typeSummary(w)}）${filterNote}`;
+};
 
 const b64 = t => Buffer.from(t, 'utf8').toString('base64');
 
@@ -426,48 +437,144 @@ export async function sendMail(text) {
   }
 }
 
-// ---------- 1回分のチェック ----------
-export const newState = () => ({ notified: {}, active: {}, ended: {}, rowErrors: {}, fails: 0, failNotified: false });
+// LINE Messaging API で送る。LINE_USER_ID があれば個別送信（push/multicast）、なければ broadcast
+export async function sendLine(text) {
+  if (DRY_RUN) { console.log(`--- LINE（送信しない確認モード）---\n${text}\n---`); return; }
+  const token = env.LINE_CHANNEL_ACCESS_TOKEN.trim();
+  const ids = (env.LINE_USER_ID || '').split(/[,、\s]+/).filter(Boolean);
+  const message = { type: 'text', text: String(text).slice(0, 4900) };
+  const [endpoint, body] = ids.length === 1
+    ? ['push', { to: ids[0], messages: [message] }]
+    : ids.length > 1
+      ? ['multicast', { to: ids, messages: [message] }]
+      : ['broadcast', { messages: [message] }];
+  const r = await fetch(`https://api.line.me/v2/bot/message/${endpoint}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(20000),
+  });
+  if (r.status === 401) throw new Error('LINE通知を送れません（LINE_CHANNEL_ACCESS_TOKEN を確認してください）');
+  if (!r.ok) throw new Error(`LINE通知を送れません（HTTP ${r.status}）`);
+}
 
-export async function runOnce(state, { loadSheet, loadUrlSheet, check, send, resolveHotelName, today = todayJst() }) {
+export async function sendNotify(text) {
+  if (env.LINE_CHANNEL_ACCESS_TOKEN?.trim()) return sendLine(text);
+  return sendMail(text);
+}
+
+// GAS Web アプリ経由でスプレッドシートの「状態」列を更新する（変化があった行だけ送る）
+export async function writeSheetStatuses(updates) {
+  if (!updates.length) return;
+  if (DRY_RUN) {
+    console.log(`--- シート状態更新（確認モード）---\n${updates.map(u => `${u.sheet} ${u.line}行目: ${u.text || '（空欄）'}`).join('\n')}\n---`);
+    return;
+  }
+  const url = (env.STATUS_WEBHOOK_URL || '').trim();
+  if (!url) return;
+  const r = await fetch(url, {
+    method: 'POST',
+    redirect: 'follow',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: (env.STATUS_WEBHOOK_TOKEN || '').trim(), updates }),
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!r.ok) throw new Error(`シートの状態を書き込めません（HTTP ${r.status}）`);
+  const ct = r.headers.get('content-type') || '';
+  if (ct.includes('application/json')) {
+    const res = await r.json();
+    if (res && res.ok === false) throw new Error('シートの状態を書き込めません（トークンまたはGAS設定を確認してください）');
+  }
+}
+
+// ---------- 1回分のチェック ----------
+export const newState = () => ({ notified: {}, active: {}, ended: {}, rowErrors: {}, sheetStatus: {}, fails: 0, failNotified: false });
+
+function collectInactiveStatuses(csv, sheetName, isUrl) {
+  const [head = [], ...body] = parseCsv(csv);
+  const names = head.map(norm);
+  const colWatch = names.indexOf(norm('監視'));
+  const colKey = names.indexOf(norm(isUrl ? 'URL' : '店舗名'));
+  const colDate = names.indexOf(norm('チェックイン'));
+  const out = [];
+  body.forEach((cells, i) => {
+    const line = i + 2;
+    const w = colWatch >= 0 ? String(cells[colWatch] ?? '').trim() : '';
+    const k = colKey >= 0 ? String(cells[colKey] ?? '').trim() : '';
+    const d = colDate >= 0 ? String(cells[colDate] ?? '').trim() : '';
+    if (isOn(w)) {
+      if (!k && !d) out.push({ sheet: sheetName, line, base: '⚠ 未入力（URLまたは店舗名・チェックインを入れてください）' });
+    } else if (k || d || norm(w) === 'off') {
+      out.push({ sheet: sheetName, line, base: '— 停止中' });
+    } else {
+      out.push({ sheet: sheetName, line, base: '' });
+    }
+  });
+  return out;
+}
+
+export async function runOnce(state, {
+  loadSheet, loadUrlSheet, check, send, writeStatus, resolveHotelName,
+  today = todayJst(), now = Date.now(), vacancyOnly = true,
+}) {
   const cache = new Map();
   const count = { rows: 0, hits: 0, sent: 0, errors: 0 };
   const seen = new Set(), errorsNow = new Set();
   const reports = [];
+  const statusMap = new Map(); // `${sheet}|${line}` -> { sheet, line, base }
   let lastError = null;
 
+  const setStatus = (sheet, line, base) => statusMap.set(`${sheet}|${line}`, { sheet, line, base });
+
   const mainCsv = await loadSheet();
-  const rows = mainCsv ? parseSheet(mainCsv) : [];
+  const rows = [];
+  if (mainCsv) {
+    rows.push(...parseSheet(mainCsv));
+    for (const s of collectInactiveStatuses(mainCsv, '監視リスト', false)) setStatus(s.sheet, s.line, s.base);
+  }
   if (loadUrlSheet) {
     const urlCsv = await loadUrlSheet();
-    if (urlCsv) rows.push(...parseUrlSheet(urlCsv, URL_SHEET_NAME || 'URL監視'));
+    if (urlCsv) {
+      const urlName = URL_SHEET_NAME || 'URL監視';
+      rows.push(...parseUrlSheet(urlCsv, urlName));
+      for (const s of collectInactiveStatuses(urlCsv, urlName, true)) setStatus(s.sheet, s.line, s.base);
+    }
   }
 
   for (const row of rows) {
+    const sheetName = row.sheet || '監視リスト';
     let w;
     try {
       w = row.isUrl ? toUrlWatch(row) : toWatch(row);
-      if (seen.has(w.key)) continue; // 同じ条件の行が2つあっても1回だけ
+      if (seen.has(w.key)) {
+        setStatus(sheetName, row.line, '🔁 監視中（他行と同じ条件）');
+        continue; // 同じ条件の行が2つあっても1回だけ
+      }
       seen.add(w.key);
       if (w.checkin < today) {
         if (state.active[w.key]) {
           let label = w.hotel;
           if (!label && w.hotelCode) {
-            try { label = await resolveHotelName?.(w.hotelCode); } catch { /* 終了通知は店舗コードでも送る */ }
+            try { label = await resolveHotelName?.(w.hotelCode); } catch { /* 終了表示は店舗コードでも可 */ }
             label ||= `店舗コード${w.hotelCode}`;
           }
-          await send(`🏁 チェックイン日を過ぎたので監視を終了しました\n${label}　${condText(w)}`);
+          if (!vacancyOnly) await send(`🏁 チェックイン日を過ぎたので監視を終了しました\n${label}　${condText(w)}`);
           delete state.active[w.key];
           state.ended[w.key] = true;
-        } else if (!state.ended[w.key]) throw new SheetError(`チェックイン「${row.get('チェックイン') || w.checkin}」は過ぎています`);
+          setStatus(sheetName, row.line, `🏁 監視終了｜${label} ${condText(w)}`);
+        } else if (!state.ended[w.key]) {
+          throw new SheetError(`チェックイン「${row.get('チェックイン') || w.checkin}」は過ぎています`);
+        } else {
+          setStatus(sheetName, row.line, `🏁 監視終了｜${w.hotel || `店舗コード${w.hotelCode}`} ${condText(w)}`);
+        }
         delete state.notified[w.key];
         continue;
       }
       count.rows++;
-      const isNew = !state.active[w.key];
       const { hotel, vacant } = await check(w, cache);
       count.hits += vacant.length;
       reports.push(`■ ${hotel.name}\n${condText(w)}\n${vacant.length ? `${vacant.map(v => roomText(v, w)).join('\n')}\n予約はこちら\n${bookingUrl(hotel.hotelCode, w)}` : '・空室なし'}`);
+      setStatus(sheetName, row.line, watchStatusText(hotel, w, vacant));
 
       const done = (state.notified[w.key] ??= {}); // 部屋タイプ → 満室が続いた回数
       const roomKey = v => hide(`${w.key}|${v.id}`);
@@ -480,34 +587,61 @@ export async function runOnce(state, { loadSheet, loadUrlSheet, check, send, res
         await send(vacancyMessage(hotel, w, fresh));
         for (const v of fresh) done[roomKey(v)] = 0;
         count.sent++;
-      } else if (isNew) {
-        await send(startMessage(hotel, w));
-        count.sent++;
       }
       state.active[w.key] = true;
     } catch (e) {
       count.errors++;
-      const sheetName = row.sheet || '監視リスト';
       const reportPrefix = row.isUrl ? `${sheetName} ` : '';
       if (e instanceof SheetError) {
         const k = hide(`${row.isUrl ? `${sheetName}|` : ''}${w?.key ?? row.line}|${e.message}`);
         errorsNow.add(k);
         reports.push(`■ ${reportPrefix}${row.line}行目\n・⚠ ${e.message}`);
+        setStatus(sheetName, row.line, `⚠ 要確認：${e.message}`);
         const n = Number(state.rowErrors[k] ?? 0) + 1; // 続いた回数
-        if (n === e.after) await send(`⚠ ${sheetName}の${row.line}行目を確認してください\n${e.message}`);
+        if (!vacancyOnly && n === e.after) await send(`⚠ ${sheetName}の${row.line}行目を確認してください\n${e.message}`);
         state.rowErrors[k] = n;
       } else {
         lastError = e;
         reports.push(`■ ${reportPrefix}${row.line}行目\n・⚠ ${e.message}`);
+        setStatus(sheetName, row.line, `⚠ 一時エラー：${e.message}`);
       }
     }
   }
+
+  // スプレッドシートの「状態」列を更新（前回から変化した行だけ送る）
+  state.sheetStatus ??= {};
+  const stamp = nowStampJst(now);
+  const pending = [];
+  for (const { sheet, line, base } of statusMap.values()) {
+    const sk = hide(`${sheet}|${line}`);
+    if (!base) {
+      if (sk in state.sheetStatus) pending.push({ sheet, line, text: '', sk, sv: null });
+      continue;
+    }
+    const sv = hide(base);
+    if (state.sheetStatus[sk] !== sv) {
+      const text = base === '— 停止中' ? base : `${base}（${stamp}確認）`;
+      pending.push({ sheet, line, text, sk, sv });
+    }
+  }
+  if (pending.length && writeStatus) {
+    try {
+      await writeStatus(pending.map(({ sheet, line, text }) => ({ sheet, line, text })));
+      for (const p of pending) {
+        if (p.sv === null) delete state.sheetStatus[p.sk];
+        else state.sheetStatus[p.sk] = p.sv;
+      }
+    } catch (e) {
+      console.error(`[${nowText()}] ${e.message}`);
+    }
+  }
+
   // OFFにした行・直した行の記録は消す（またONにしたら改めて通知する）
   for (const k of Object.keys(state.active)) if (!seen.has(k)) delete state.active[k];
   for (const k of Object.keys(state.ended)) if (!seen.has(k)) delete state.ended[k];
   for (const k of Object.keys(state.notified)) if (!seen.has(k)) delete state.notified[k];
   for (const k of Object.keys(state.rowErrors)) if (!errorsNow.has(k)) delete state.rowErrors[k];
-  return { count, reports, lastError };
+  return { count, reports, lastError, statusUpdates: pending.map(({ sheet, line, text }) => ({ sheet, line, text })) };
 }
 
 async function loadSheet() {
@@ -542,8 +676,12 @@ export async function loadUrlSheet() {
 const resolveHotelName = async code => (await findHotelByCode(code)).name;
 
 export async function main() {
-  for (const k of ['MAIL_USER', 'MAIL_PASSWORD', 'MAIL_TO']) {
-    if (!DRY_RUN && !env[k]?.trim()) throw new Error(`${k} が設定されていません`);
+  const hasLine = Boolean(env.LINE_CHANNEL_ACCESS_TOKEN?.trim());
+  const vacancyOnly = env.VACANCY_ONLY_NOTIFY !== 'false';
+  if (!DRY_RUN && !hasLine) {
+    for (const k of ['MAIL_USER', 'MAIL_PASSWORD', 'MAIL_TO']) {
+      if (!env[k]?.trim()) throw new Error(`${k} が設定されていません（LINE を使う場合は LINE_CHANNEL_ACCESS_TOKEN を設定してください）`);
+    }
   }
   if (!env.SHEET_CSV_FILE && !env.URL_SHEET_CSV_FILE && !env.SHEET_ID) throw new Error('SHEET_ID が設定されていません');
   let state = newState();
@@ -551,8 +689,8 @@ export async function main() {
   const save = () => { fs.mkdirSync(path.dirname(STATE), { recursive: true }); fs.writeFileSync(STATE, JSON.stringify(state)); };
 
   if (TEST) { // 1回だけ調べ、結果を必ず送って終わる。本番の記録は変えない
-    const { reports } = await runOnce(newState(), { loadSheet, loadUrlSheet, check, send: async () => {}, resolveHotelName });
-    await sendMail(`🧪 東横イン空室監視 テスト\n\n${reports.join('\n\n') || '監視がONの行がありません'}`);
+    const { reports } = await runOnce(newState(), { loadSheet, loadUrlSheet, check, send: async () => {}, writeStatus: writeSheetStatuses, resolveHotelName, vacancyOnly });
+    await sendNotify(`🧪 東横イン空室監視 テスト\n\n${reports.join('\n\n') || '監視がONの行がありません'}`);
     return;
   }
 
@@ -561,19 +699,19 @@ export async function main() {
     const startedAt = Date.now();
     let error = null;
     try {
-      const { count, lastError } = await runOnce(state, { loadSheet, loadUrlSheet, check, send: sendMail, resolveHotelName });
+      const { count, lastError } = await runOnce(state, { loadSheet, loadUrlSheet, check, send: sendNotify, writeStatus: writeSheetStatuses, resolveHotelName, vacancyOnly });
       error = lastError;
       console.log(`[${nowText()}] 監視${count.rows}行 / 空室${count.hits}件 / 通知${count.sent}件 / エラー${count.errors}件`);
     } catch (e) { error = e; }
     try {
       if (error) {
         console.error(`[${nowText()}] エラー（${++state.fails}回連続）: ${error.message}`);
-        if (state.fails >= ERROR_NOTIFY_AFTER && !state.failNotified) {
-          await sendMail(`⚠ 東横インの空室監視でエラーが続いています\n${error.message}`);
+        if (!vacancyOnly && state.fails >= ERROR_NOTIFY_AFTER && !state.failNotified) {
+          await sendNotify(`⚠ 東横インの空室監視でエラーが続いています\n${error.message}`);
           state.failNotified = true;
         }
       } else {
-        if (state.failNotified) await sendMail('✅ 東横インの空室監視が復旧しました');
+        if (!vacancyOnly && state.failNotified) await sendNotify('✅ 東横インの空室監視が復旧しました');
         state.fails = 0;
         state.failNotified = false;
       }
