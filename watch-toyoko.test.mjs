@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
-import { parseSheet, toWatch, jpName, typeMatches, findVacant, runOnce, newState, SheetError, bookingUrl, buildMail, sendMail } from './watch-toyoko.mjs';
+import { parseSheet, toWatch, parseToyokoUrl, parseUrlSheet, toUrlWatch, jpName, typeMatches, findVacant, runOnce, newState, SheetError, bookingUrl, buildMail, sendMail } from './watch-toyoko.mjs';
 
 const HEAD = '監視,店舗名,部屋タイプ,禁煙・喫煙,人数,部屋数,チェックイン,泊数,メモ\r\n';
 const watch = line => toWatch(parseSheet(HEAD + line)[0]);
@@ -160,3 +160,75 @@ test('メール送信：模擬サーバーに届き、ログイン失敗はエ�
     await assert.rejects(sendMail('x'), /ログインできません/);
   } finally { server.close(); }
 });
+
+test('URL解析：予約画面・検索結果・店舗ページから条件を取り出す', () => {
+  assert.deepEqual(
+    parseToyokoUrl('https://www.toyoko-inn.com/search/result/room_plan/?hotel=00059&start=2027-01-17&end=2027-01-19&room=2&people=2&smoking=noSmoking&tab=roomType'),
+    { hotelCode: '00059', checkin: '2027-01-17', nights: 2, people: 2, rooms: 2, smoking: 'noSmoking' },
+  );
+  assert.deepEqual(
+    parseToyokoUrl('https://www.toyoko-inn.com/search/result/?hotel=59&start=2027-01-17'),
+    { hotelCode: '00059', checkin: '2027-01-17', nights: 1, people: null, rooms: null, smoking: null },
+  );
+  assert.deepEqual(
+    parseToyokoUrl('https://www.toyoko-inn.com/en/search/detail/00269/recommend/'),
+    { hotelCode: '00269', checkin: null, nights: null, people: null, rooms: null, smoking: null },
+  );
+  for (const bad of [
+    'not-a-url',
+    'https://example.com/search/result/room_plan/?hotel=00059&start=2027-01-17',
+    'https://www.toyoko-inn.com/search/result/?area=431&start=2027-01-17',
+    'https://www.toyoko-inn.com/search/result/room_plan/?hotel=abc&start=2027-01-17',
+    'https://www.toyoko-inn.com/search/result/room_plan/?hotel=00059&start=2027-01-17&end=2027-01-17',
+    'https://www.toyoko-inn.com/search/result/room_plan/?hotel=00059&start=2027-01-01&end=2027-02-15',
+    'https://www.toyoko-inn.com/search/result/room_plan/?hotel=00059&end=2027-01-18',
+    'https://www.toyoko-inn.com/search/result/room_plan/?hotel=00059&start=2027-01-17&smoking=unknown',
+  ]) {
+    assert.throws(() => parseToyokoUrl(bad), SheetError, bad);
+  }
+});
+
+test('URL監視タブ：最小列でも動き、他列で上書き・絞り込みできる', () => {
+  const minRows = parseUrlSheet('監視,URL\nON,https://www.toyoko-inn.com/search/result/room_plan/?hotel=00059&start=2027-01-17&end=2027-01-18&room=1&people=2&smoking=noSmoking\nON,\n');
+  assert.equal(minRows.length, 1);
+  const w1 = toUrlWatch(minRows[0]);
+  assert.deepEqual([w1.hotelCode, w1.checkin, w1.nights, w1.people, w1.rooms, w1.smoking, w1.types], ['00059', '2027-01-17', 1, 2, 1, 'noSmoking', []]);
+
+  const fullHead = '監視,URL,部屋タイプ,チェックイン,泊数,禁煙・喫煙,人数,部屋数,メモ\n';
+  const rows = parseUrlSheet(fullHead + 'ON,https://www.toyoko-inn.com/search/detail/00059/,"シングル, ツイン",2027/01/20,2,禁煙,2,1,メモ\n');
+  const w2 = toUrlWatch(rows[0]);
+  assert.deepEqual([w2.hotelCode, w2.checkin, w2.nights, w2.people, w2.rooms, w2.smoking, w2.types], ['00059', '2027-01-20', 2, 2, 1, 'noSmoking', ['シングル', 'ツイン']]);
+
+  // 日付なしURLでチェックイン列がないときはすぐエラー(after=1)、列があるが空なら入力途中(after=5)
+  const noDateMin = parseUrlSheet('監視,URL\nON,https://www.toyoko-inn.com/search/detail/00059/\n')[0];
+  assert.throws(() => toUrlWatch(noDateMin), e => e instanceof SheetError && e.after === 1);
+  const noDateFull = parseUrlSheet(fullHead + 'ON,https://www.toyoko-inn.com/search/detail/00059/,,,,,,,\n')[0];
+  assert.throws(() => toUrlWatch(noDateFull), e => e instanceof SheetError && e.after === 5);
+  assert.throws(() => parseUrlSheet('監視,リンク\nON,https://www.toyoko-inn.com/\n'), /「URL」の列が見つかりません/);
+});
+
+test('URL監視タブ：runOnce で監視リストと併用し、終了通知やエラー通知がタブ名付きで届く', async () => {
+  const state = newState(), sent = [];
+  const urlHead = '監視,URL,部屋タイプ,メモ\n';
+  let urlCsv = urlHead
+    + 'ON,https://www.toyoko-inn.com/search/result/room_plan/?hotel=00059&start=2027-01-17&end=2027-01-18&room=1&people=1&smoking=noSmoking,シングル,\n'
+    + 'ON,https://example.com/bad,,\n';
+  const opt = (today = '2027-01-01') => ({
+    today,
+    loadSheet: async () => HEAD + 'OFF,A,,,,,,,\n',
+    loadUrlSheet: async () => urlCsv,
+    resolveHotelName: async code => (code === '00059' ? '東横INN札幌駅南口' : null),
+    check: async w => ({ hotel: { name: '東横INN札幌駅南口', hotelCode: w.hotelCode }, vacant: [{ id: 'SK', name: 'シングル', smoking: false, general: 1, member: 1 }] }),
+    send: async t => { sent.push(t); },
+  });
+  await runOnce(state, opt());
+  assert.equal(sent.length, 2);
+  assert.match(sent[0], /東横INN札幌駅南口/);
+  assert.match(sent[1], /⚠ URL監視の3行目を確認してください/);
+
+  // 翌日に終了通知が店舗名付きで届く
+  await runOnce(state, opt('2027-01-18'));
+  assert.equal(sent.length, 3);
+  assert.match(sent[2], /🏁 チェックイン日を過ぎたので監視を終了しました\n東横INN札幌駅南口/);
+});
+

@@ -18,6 +18,7 @@ const CLEAR_AFTER = 2;         // この回数続けて満室なら「通知済�
 const TEST = env.TEST_MODE === 'true';
 const DRY_RUN = env.DRY_RUN === 'true'; // メールを送らず画面に出す（手元での確認用）
 const STATE = env.STATE_FILE || 'state/state.json';
+const URL_SHEET_NAME = (env.URL_SHEET_NAME ?? 'URL監視').trim();
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const norm = s => String(s ?? '').normalize('NFKC').replace(/\s+/g, '').toLowerCase();
@@ -54,6 +55,32 @@ export function parseCsv(text) {
   return rows;
 }
 
+const isOn = v => ['on', 'true', '1', '○', '◯', '✓'].includes(norm(v));
+
+function parseDate(raw, label = 'チェックイン') {
+  const m = norm(raw).match(/^(\d{4})[/\-.年](\d{1,2})[/\-.月](\d{1,2})日?$/);
+  const d = m && `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+  if (!d || Number.isNaN(Date.parse(d)) || addDays(d, 0) !== d) {
+    throw new SheetError(`${label}「${raw}」は 2027/01/17 の形で入れてください`);
+  }
+  return d;
+}
+
+function parseIntRange(raw, label, max, fallback = 1) {
+  const v = norm(raw);
+  if (!v) return fallback;
+  const n = Number(v.replace(/[人名室泊]$/, ''));
+  if (!Number.isInteger(n) || n < 1 || n > max) throw new SheetError(`${label}「${raw}」は1〜${max}の数字で入れてください`);
+  return n;
+}
+
+function parseSmoking(raw, label = '禁煙・喫煙') {
+  const s = norm(raw);
+  const smoking = { 禁煙: 'noSmoking', 喫煙: 'smoking', どちらでも: 'all', nosmoking: 'noSmoking', smoking: 'smoking', all: 'all', '': 'all' }[s];
+  if (!smoking) throw new SheetError(`${label}「${raw}」は 禁煙／喫煙／どちらでも のどれかにしてください`);
+  return smoking;
+}
+
 export function parseSheet(csv) {
   const [head, ...body] = parseCsv(csv);
   const names = head.map(norm);
@@ -63,36 +90,110 @@ export function parseSheet(csv) {
     if (col[h] < 0) throw new Error(`スプレッドシートに「${h}」の列が見つかりません（共有設定も確認してください）`);
   }
   return body
-    .map((cells, i) => ({ line: i + 2, get: h => String(cells[col[h]] ?? '').trim() }))
-    .filter(r => ['on', 'true', '1', '○', '◯', '✓'].includes(norm(r.get('監視'))))
+    .map((cells, i) => ({ sheet: '監視リスト', isUrl: false, line: i + 2, get: h => String(cells[col[h]] ?? '').trim() }))
+    .filter(r => isOn(r.get('監視')))
     .filter(r => r.get('店舗名') || r.get('チェックイン')); // ONだけ選んだ行は、まだ書いていないとみなす
 }
 
 // 1行を監視条件に直す
 export function toWatch(row) {
-  const int = (h, max) => {
-    const v = norm(row.get(h)) || '1';
-    const n = Number(v.replace(/[人名室泊]$/, ''));
-    if (!Number.isInteger(n) || n < 1 || n > max) throw new SheetError(`${h}「${row.get(h)}」は1〜${max}の数字で入れてください`);
-    return n;
-  };
   const hotel = row.get('店舗名');
   if (!hotel) throw new SheetError('店舗名が空です', 5);
   if (!row.get('チェックイン')) throw new SheetError('チェックインが空です', 5);
-  const m = norm(row.get('チェックイン')).match(/^(\d{4})[/\-.年](\d{1,2})[/\-.月](\d{1,2})日?$/);
-  const checkin = m && `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
-  if (!checkin || Number.isNaN(Date.parse(checkin)) || addDays(checkin, 0) !== checkin) {
-    throw new SheetError(`チェックイン「${row.get('チェックイン')}」は 2027/01/17 の形で入れてください`);
-  }
-  const s = norm(row.get('禁煙・喫煙'));
-  const smoking = { 禁煙: 'noSmoking', 喫煙: 'smoking', どちらでも: 'all', '': 'all' }[s];
-  if (!smoking) throw new SheetError(`禁煙・喫煙「${row.get('禁煙・喫煙')}」は 禁煙／喫煙／どちらでも のどれかにしてください`);
+  const checkin = parseDate(row.get('チェックイン'));
+  const smoking = parseSmoking(row.get('禁煙・喫煙'));
   const w = {
     hotel, checkin, smoking,
     types: row.get('部屋タイプ').split(/[,、，\n]/).map(norm).filter(Boolean),
-    people: int('人数', 9), rooms: int('部屋数', 9), nights: int('泊数', 30),
+    people: parseIntRange(row.get('人数'), '人数', 9),
+    rooms: parseIntRange(row.get('部屋数'), '部屋数', 9),
+    nights: parseIntRange(row.get('泊数'), '泊数', 30),
   };
   w.key = hide(JSON.stringify([norm(hotel), w.types, smoking, w.people, w.rooms, checkin, w.nights]));
+  return w;
+}
+
+// ---------- URL監視タブ ----------
+export function parseToyokoUrl(raw) {
+  let u;
+  try { u = new URL(String(raw ?? '').trim()); } catch {
+    throw new SheetError('URLの形が正しくありません（https://www.toyoko-inn.com/... の形で入れてください）');
+  }
+  if (!['http:', 'https:'].includes(u.protocol) || (u.hostname !== 'toyoko-inn.com' && !u.hostname.endsWith('.toyoko-inn.com'))) {
+    throw new SheetError('東横イン公式サイト（toyoko-inn.com）のURLを入れてください');
+  }
+  const codeParam = u.searchParams.get('hotel') || u.searchParams.get('hotelCode') || '';
+  const pathMatch = u.pathname.match(/\/(?:search\/detail|hotel)\/(\d{1,5})(?:\/|$)/i);
+  const rawCode = codeParam.trim() || pathMatch?.[1] || '';
+  if (!/^\d{1,5}$/.test(rawCode)) {
+    throw new SheetError('URLから店舗コードを読み取れません（店舗を選んで開いたページのURLを貼ってください）');
+  }
+  const hotelCode = rawCode.padStart(5, '0');
+
+  const startRaw = (u.searchParams.get('start') || u.searchParams.get('checkin') || '').trim();
+  const endRaw = (u.searchParams.get('end') || u.searchParams.get('checkout') || '').trim();
+  if (!startRaw && endRaw) throw new SheetError('URLにチェックイン日（start）がありません');
+  const checkin = startRaw ? parseDate(startRaw, 'URLのチェックイン日') : null;
+  let nights = null;
+  if (checkin) {
+    if (endRaw) {
+      const checkout = parseDate(endRaw, 'URLのチェックアウト日');
+      nights = Math.round((Date.parse(checkout + 'T00:00:00Z') - Date.parse(checkin + 'T00:00:00Z')) / 86400e3);
+      if (nights < 1) throw new SheetError('URLのチェックアウト日がチェックイン日以前になっています');
+      if (nights > 30) throw new SheetError('URLの泊数は1〜30泊にしてください');
+    } else {
+      nights = 1;
+    }
+  }
+
+  const peopleRaw = (u.searchParams.get('people') || '').trim();
+  const roomRaw = (u.searchParams.get('room') || '').trim();
+  const smokingRaw = (u.searchParams.get('smoking') || u.searchParams.get('smokingType') || '').trim();
+  return {
+    hotelCode, checkin, nights,
+    people: peopleRaw ? parseIntRange(peopleRaw, 'URLの人数', 9) : null,
+    rooms: roomRaw ? parseIntRange(roomRaw, 'URLの部屋数', 9) : null,
+    smoking: smokingRaw ? parseSmoking(smokingRaw, 'URLの禁煙・喫煙') : null,
+  };
+}
+
+export function parseUrlSheet(csv, sheetName = URL_SHEET_NAME || 'URL監視') {
+  const [head, ...body] = parseCsv(csv);
+  const names = head.map(norm);
+  const col = {};
+  for (const h of ['監視', 'URL']) {
+    col[h] = names.indexOf(norm(h));
+    if (col[h] < 0) throw new Error(`「${sheetName}」タブに「${h}」の列が見つかりません`);
+  }
+  for (const h of ['部屋タイプ', '禁煙・喫煙', '人数', '部屋数', 'チェックイン', '泊数']) {
+    col[h] = names.indexOf(norm(h));
+  }
+  return body
+    .map((cells, i) => ({
+      sheet: sheetName, isUrl: true, line: i + 2,
+      has: h => col[h] >= 0,
+      get: h => (col[h] >= 0 ? String(cells[col[h]] ?? '').trim() : ''),
+    }))
+    .filter(r => isOn(r.get('監視')))
+    .filter(r => r.get('URL') || r.get('チェックイン')); // ONだけ選んだ行は、まだ書いていないとみなす
+}
+
+export function toUrlWatch(row) {
+  const url = row.get('URL');
+  if (!url) throw new SheetError('URLが空です', 5);
+  const parsed = parseToyokoUrl(url);
+  const sheetCheckin = row.get('チェックイン');
+  const checkin = sheetCheckin ? parseDate(sheetCheckin) : parsed.checkin;
+  if (!checkin) {
+    throw new SheetError('チェックイン日がありません（日付入りのURLを貼るか、「チェックイン」列に入れてください）', row.has('チェックイン') ? 5 : 1);
+  }
+  const nights = row.get('泊数') ? parseIntRange(row.get('泊数'), '泊数', 30) : (parsed.nights ?? 1);
+  const people = row.get('人数') ? parseIntRange(row.get('人数'), '人数', 9) : (parsed.people ?? 1);
+  const rooms = row.get('部屋数') ? parseIntRange(row.get('部屋数'), '部屋数', 9) : (parsed.rooms ?? 1);
+  const smoking = row.get('禁煙・喫煙') ? parseSmoking(row.get('禁煙・喫煙')) : (parsed.smoking ?? 'all');
+  const types = row.get('部屋タイプ').split(/[,、，\n]/).map(norm).filter(Boolean);
+  const w = { hotel: null, hotelCode: parsed.hotelCode, checkin, smoking, types, people, rooms, nights };
+  w.key = hide(JSON.stringify(['url', parsed.hotelCode, w.types, smoking, w.people, w.rooms, checkin, w.nights]));
   return w;
 }
 
@@ -147,7 +248,11 @@ async function api(proc, json, dateFields = []) {
   const input = { 0: { json, meta: { values: Object.fromEntries(dateFields.map(f => [f, ['Date']])) } } };
   const r = await fetch(`${SITE}/api/trpc/${proc}?batch=1&input=${encodeURIComponent(JSON.stringify(input))}`,
     { signal: AbortSignal.timeout(20000) });
-  if (!r.ok) throw new Error(`東横インのサイトがエラーを返しました（HTTP ${r.status}）`);
+  if (!r.ok) {
+    const err = new Error(`東横インのサイトがエラーを返しました（HTTP ${r.status}）`);
+    err.status = r.status;
+    throw err;
+  }
   const data = (await r.json())?.[0]?.result?.data?.json;
   if (!data) throw new Error('東横インのサイトの応答が読めません（作りが変わった可能性）');
   return data;
@@ -155,6 +260,7 @@ async function api(proc, json, dateFields = []) {
 const jstMidnight = d => new Date(d + 'T00:00:00+09:00').toISOString();
 
 const hotelCache = new Map();
+const hotelCodeCache = new Map();
 async function findHotel(name) {
   const word = norm(name).replace(/^東横(inn|イン)/, '');
   if (hotelCache.has(word)) return hotelCache.get(word);
@@ -168,6 +274,24 @@ async function findHotel(name) {
       : `店舗名「${name}」が見つかりません`);
   }
   hotelCache.set(word, hit);
+  if (hit.hotelCode) hotelCodeCache.set(hit.hotelCode, hit);
+  return hit;
+}
+
+export async function findHotelByCode(code) {
+  if (hotelCodeCache.has(code)) return hotelCodeCache.get(code);
+  let data;
+  try {
+    data = await api('public.hotels.byId', { hotelCode: code, locale: 'ja' });
+  } catch (e) {
+    if (e.status === 404) throw new SheetError(`店舗コード「${code}」の店舗が見つかりません`);
+    throw e;
+  }
+  if (!data?.name || typeof data.name !== 'string') {
+    throw new Error('店舗情報の応答が読めません（作りが変わった可能性）');
+  }
+  const hit = { hotelCode: String(data.hotelCode || code), name: data.name };
+  hotelCodeCache.set(code, hit);
   return hit;
 }
 
@@ -208,7 +332,7 @@ async function enoughRooms(code, w) {
 }
 
 export async function check(w, cache = new Map()) {
-  const hotel = await findHotel(w.hotel);
+  const hotel = w.hotelCode ? await findHotelByCode(w.hotelCode) : await findHotel(w.hotel);
   const rooms = await fetchRooms(hotel.hotelCode, w, cache);
   if (!rooms.some(r => typeMatches(r, w.types))) {
     throw new SheetError(`部屋タイプ「${w.types.join('、')}」は${hotel.name}にありません（${[...new Set(rooms.map(r => jpName(r.roomClassName)))].join('、')}）`);
@@ -293,25 +417,37 @@ export async function sendMail(text) {
 // ---------- 1回分のチェック ----------
 export const newState = () => ({ notified: {}, active: {}, ended: {}, rowErrors: {}, fails: 0, failNotified: false });
 
-export async function runOnce(state, { loadSheet, check, send, today = todayJst() }) {
+export async function runOnce(state, { loadSheet, loadUrlSheet, check, send, resolveHotelName, today = todayJst() }) {
   const cache = new Map();
   const count = { rows: 0, hits: 0, sent: 0, errors: 0 };
   const seen = new Set(), errorsNow = new Set();
   const reports = [];
   let lastError = null;
 
-  for (const row of parseSheet(await loadSheet())) {
+  const mainCsv = await loadSheet();
+  const rows = mainCsv ? parseSheet(mainCsv) : [];
+  if (loadUrlSheet) {
+    const urlCsv = await loadUrlSheet();
+    if (urlCsv) rows.push(...parseUrlSheet(urlCsv, URL_SHEET_NAME || 'URL監視'));
+  }
+
+  for (const row of rows) {
     let w;
     try {
-      w = toWatch(row);
+      w = row.isUrl ? toUrlWatch(row) : toWatch(row);
       if (seen.has(w.key)) continue; // 同じ条件の行が2つあっても1回だけ
       seen.add(w.key);
       if (w.checkin < today) {
         if (state.active[w.key]) {
-          await send(`🏁 チェックイン日を過ぎたので監視を終了しました\n${w.hotel}　${condText(w)}`);
+          let label = w.hotel;
+          if (!label && w.hotelCode) {
+            try { label = await resolveHotelName?.(w.hotelCode); } catch { /* 終了通知は店舗コードでも送る */ }
+            label ||= `店舗コード${w.hotelCode}`;
+          }
+          await send(`🏁 チェックイン日を過ぎたので監視を終了しました\n${label}　${condText(w)}`);
           delete state.active[w.key];
           state.ended[w.key] = true;
-        } else if (!state.ended[w.key]) throw new SheetError(`チェックイン「${row.get('チェックイン')}」は過ぎています`);
+        } else if (!state.ended[w.key]) throw new SheetError(`チェックイン「${row.get('チェックイン') || w.checkin}」は過ぎています`);
         delete state.notified[w.key];
         continue;
       }
@@ -335,16 +471,18 @@ export async function runOnce(state, { loadSheet, check, send, today = todayJst(
       }
     } catch (e) {
       count.errors++;
+      const sheetName = row.sheet || '監視リスト';
+      const reportPrefix = row.isUrl ? `${sheetName} ` : '';
       if (e instanceof SheetError) {
-        const k = hide(`${w?.key ?? row.line}|${e.message}`);
+        const k = hide(`${row.isUrl ? `${sheetName}|` : ''}${w?.key ?? row.line}|${e.message}`);
         errorsNow.add(k);
-        reports.push(`■ ${row.line}行目\n・⚠ ${e.message}`);
+        reports.push(`■ ${reportPrefix}${row.line}行目\n・⚠ ${e.message}`);
         const n = Number(state.rowErrors[k] ?? 0) + 1; // 続いた回数
-        if (n === e.after) await send(`⚠ 監視リストの${row.line}行目を確認してください\n${e.message}`);
+        if (n === e.after) await send(`⚠ ${sheetName}の${row.line}行目を確認してください\n${e.message}`);
         state.rowErrors[k] = n;
       } else {
         lastError = e;
-        reports.push(`■ ${row.line}行目\n・⚠ ${e.message}`);
+        reports.push(`■ ${reportPrefix}${row.line}行目\n・⚠ ${e.message}`);
       }
     }
   }
@@ -358,6 +496,7 @@ export async function runOnce(state, { loadSheet, check, send, today = todayJst(
 
 async function loadSheet() {
   if (env.SHEET_CSV_FILE) return fs.readFileSync(env.SHEET_CSV_FILE, 'utf8');
+  if (!env.SHEET_ID) return null;
   const r = await fetch(`https://docs.google.com/spreadsheets/d/${env.SHEET_ID}/export?format=csv`, { signal: AbortSignal.timeout(20000) });
   if (!r.ok || !(r.headers.get('content-type') || '').includes('text/csv')) {
     throw new Error('スプレッドシートを読めません（共有が「リンクを知っている全員・閲覧者」か、SHEET_ID が正しいか確認してください）');
@@ -365,17 +504,38 @@ async function loadSheet() {
   return r.text();
 }
 
+export async function loadUrlSheet() {
+  if (env.URL_SHEET_CSV_FILE) return fs.readFileSync(env.URL_SHEET_CSV_FILE, 'utf8');
+  if (!env.SHEET_ID || !URL_SHEET_NAME) return null;
+  const r = await fetch(
+    `https://docs.google.com/spreadsheets/d/${env.SHEET_ID}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(URL_SHEET_NAME)}`,
+    { signal: AbortSignal.timeout(20000) },
+  );
+  if (!r.ok || !(r.headers.get('content-type') || '').includes('text/csv')) {
+    throw new Error(`スプレッドシートの「${URL_SHEET_NAME}」タブを読めません（共有設定を確認してください）`);
+  }
+  const text = await r.text();
+  if (!text.trim()) return null;
+  const [head = []] = parseCsv(text);
+  const names = head.map(norm);
+  // タブが未作成のとき Google Sheets は1枚目のタブを返すため、見出しが監視リストなら未作成とみなす
+  if (!names.includes('url') && names.includes('店舗名') && names.includes('チェックイン')) return null;
+  return text;
+}
+
+const resolveHotelName = async code => (await findHotelByCode(code)).name;
+
 export async function main() {
   for (const k of ['MAIL_USER', 'MAIL_PASSWORD', 'MAIL_TO']) {
     if (!DRY_RUN && !env[k]?.trim()) throw new Error(`${k} が設定されていません`);
   }
-  if (!env.SHEET_CSV_FILE && !env.SHEET_ID) throw new Error('SHEET_ID が設定されていません');
+  if (!env.SHEET_CSV_FILE && !env.URL_SHEET_CSV_FILE && !env.SHEET_ID) throw new Error('SHEET_ID が設定されていません');
   let state = newState();
   try { state = { ...state, ...JSON.parse(fs.readFileSync(STATE, 'utf8')) }; } catch { /* 初回は記録なし */ }
   const save = () => { fs.mkdirSync(path.dirname(STATE), { recursive: true }); fs.writeFileSync(STATE, JSON.stringify(state)); };
 
   if (TEST) { // 1回だけ調べ、結果を必ず送って終わる。本番の記録は変えない
-    const { reports } = await runOnce(newState(), { loadSheet, check, send: async () => {} });
+    const { reports } = await runOnce(newState(), { loadSheet, loadUrlSheet, check, send: async () => {}, resolveHotelName });
     await sendMail(`🧪 東横イン空室監視 テスト\n\n${reports.join('\n\n') || '監視がONの行がありません'}`);
     return;
   }
@@ -385,7 +545,7 @@ export async function main() {
     const startedAt = Date.now();
     let error = null;
     try {
-      const { count, lastError } = await runOnce(state, { loadSheet, check, send: sendMail });
+      const { count, lastError } = await runOnce(state, { loadSheet, loadUrlSheet, check, send: sendMail, resolveHotelName });
       error = lastError;
       console.log(`[${nowText()}] 監視${count.rows}行 / 空室${count.hits}件 / 通知${count.sent}件 / エラー${count.errors}件`);
     } catch (e) { error = e; }
