@@ -46,11 +46,12 @@ after(() => server.close());
 
 // ---------- 本番と同じループを、にせの時計とサイトで動かす ----------
 // csv(i) : i回目のシート（null なら共有切れ）  site(i, 日付, 店舗コード) : 部屋の一覧（例外を投げれば通信エラー）
+const URL_HEAD = '監視,URL,部屋タイプ,チェックイン,泊数,禁煙・喫煙,人数,部屋数,メモ\n';
 let serial = 0;
-async function run({ csv, site = () => [], cycles = 1, env = {}, start = START, loginOk = () => true }) {
+async function run({ csv = () => '', urlCsv = null, site = () => [], cycles = 1, env = {}, start = START, loginOk = () => true }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'toyoko-case-'));
   const real = { setTimeout: globalThis.setTimeout, now: Date.now, fetch: globalThis.fetch, log: console.log, error: console.error, env: { ...process.env } };
-  let clock = start, i = -1;
+  let clock = start, i = -1, lastMain = '';
   const times = [], logs = [];
   mails = [];
   login = () => loginOk(i);
@@ -59,9 +60,20 @@ async function run({ csv, site = () => [], cycles = 1, env = {}, start = START, 
   console.log = console.error = (...a) => logs.push(a.join(' '));
   globalThis.fetch = async url => {
     url = String(url);
+    if (url.includes('docs.google.com') && url.includes('/gviz/tq')) {
+      if (!urlCsv) {
+        // タブ未作成のとき Google Sheets は1枚目のタブを返す挙動を再現
+        return lastMain === null ? new Response('<html>', { status: 401, headers: { 'content-type': 'text/html' } })
+          : new Response(HEAD + lastMain, { headers: { 'content-type': 'text/csv' } });
+      }
+      const text = urlCsv(i);
+      return text === null ? new Response('<html>', { status: 401, headers: { 'content-type': 'text/html' } })
+        : new Response(text.includes('監視,') ? text : URL_HEAD + text, { headers: { 'content-type': 'text/csv' } });
+    }
     if (url.includes('docs.google.com')) {
       i++; times.push(clock);
       const text = csv(i);
+      lastMain = text;
       if (i === cycles - 1) clock += 1e12; // 最後の回が終わったらループを抜ける
       return text === null ? new Response('<html>', { status: 401, headers: { 'content-type': 'text/html' } })
         : new Response(HEAD + text, { headers: { 'content-type': 'text/csv' } });
@@ -70,6 +82,11 @@ async function run({ csv, site = () => [], cycles = 1, env = {}, start = START, 
     const reply = json => Response.json([{ result: { data: { json } } }]);
     if (u.pathname.endsWith('keywords.list')) {
       return reply({ hotels: HOTELS.filter(h => h[0].includes(q.word)).map(h => ({ name: '東横INN' + h[0], hotelCode: h[1] })) });
+    }
+    if (u.pathname.endsWith('public.hotels.byId')) {
+      const hit = HOTELS.find(h => h[1] === q.hotelCode);
+      if (!hit) return new Response(JSON.stringify([{ error: { json: { data: { code: 'NOT_FOUND', httpStatus: 404 } } } }]), { status: 404 });
+      return reply({ hotelCode: hit[1], name: '東横INN' + hit[0] });
     }
     if (u.pathname.endsWith('prices')) return reply({ prices: { [q.hotelCodes[0]]: { existEnoughVacantRooms: true } } });
     const from = new Date(Date.parse(q.checkinDate) + 9 * 3600e3).toISOString().slice(0, 10);
@@ -280,3 +297,74 @@ test('H-04 Secrets が足りない', async () => {
     assert.equal(r.failed?.message, `${k} が設定されていません`);
   }
 });
+
+// ---------- I. URL監視タブ ----------
+const URL_PLAN = 'https://www.toyoko-inn.com/search/result/room_plan/?hotel=00059&start=2027-01-17&end=2027-01-18&room=1&people=1&smoking=noSmoking';
+const URL_ROW = `ON,${URL_PLAN},,,,,,,\n`;
+test('I-01 予約画面のURLを貼るだけで空室を通知する', async () => {
+  const r = await run({ urlCsv: () => URL_ROW, site: () => single(2) });
+  assert.equal(vacancy(r).length, 1);
+  assert.match(r.mails[0].text, /東横INN札幌駅南口/);
+  assert.match(r.mails[0].text, /1\/17\(日\)から1泊　1名×1室　禁煙/);
+  assert.match(r.mails[0].text, /hotel=00059&start=2027-01-17&end=2027-01-18/);
+});
+test('I-02 店舗ページURLとシートのチェックイン・部屋タイプで監視できる', async () => {
+  const row = 'ON,https://www.toyoko-inn.com/search/detail/00063/,ツイン,2027/01/17,2,禁煙,2,1,\n';
+  const r = await run({ urlCsv: () => row, site: () => [room('SK', 'Single', 3), room('TK', 'Twin', 1)] });
+  assert.equal(vacancy(r).length, 1);
+  assert.match(r.mails[0].text, /東横INN函館駅前/);
+  assert.match(r.mails[0].text, /・ツイン（禁煙）残り1室/);
+  assert.doesNotMatch(r.mails[0].text, /シングル/);
+});
+test('I-03 監視リストとURL監視を併用できる', async () => {
+  const urlHakodate = 'ON,https://www.toyoko-inn.com/search/result/room_plan/?hotel=00063&start=2027-01-17&end=2027-01-18&room=1&people=1&smoking=noSmoking,,,,,,,\n';
+  const r = await run({ csv: () => ROW, urlCsv: () => urlHakodate, site: () => single(1) });
+  assert.equal(vacancy(r).length, 2);
+  assert.match(r.logs, /監視2行/);
+});
+test('I-04 URL監視タブが未作成でもエラーにならず監視リストが動く', async () => {
+  const r = await run({ csv: () => ROW, urlCsv: null, site: () => single(1) });
+  assert.equal(vacancy(r).length, 1);
+  assert.match(r.logs, /監視1行 \/ 空室1件 \/ 通知1件 \/ エラー0件/);
+});
+test('I-05 URLの不備や存在しない店舗コードはURL監視の行エラーになり他行は続く', async () => {
+  const rows = [
+    'ON,https://example.com/other,,,,,,,',
+    'ON,https://www.toyoko-inn.com/search/result/?area=431&start=2027-01-17,,,,,,,',
+    'ON,https://www.toyoko-inn.com/search/result/room_plan/?hotel=99999&start=2027-01-17&end=2027-01-18,,,,,,,',
+    URL_ROW.trim(),
+  ].join('\n') + '\n';
+  const r = await run({ urlCsv: () => rows, site: () => single(1), cycles: 2 });
+  assert.equal(vacancy(r).length, 1);
+  const warns = r.mails.filter(m => m.subject.startsWith('⚠'));
+  assert.equal(warns.length, 3);
+  assert.deepEqual(warns.map(m => m.subject), [
+    '⚠ URL監視の2行目を確認してください',
+    '⚠ URL監視の3行目を確認してください',
+    '⚠ URL監視の4行目を確認してください',
+  ]);
+});
+test('I-06 URL監視タブのONだけ空行は無視し、URL空・日付ありは5回目で1回知らせる', async () => {
+  assert.equal((await run({ urlCsv: () => 'ON,,,,,,,,\n', cycles: 6 })).mails.length, 0);
+  const onlyDate = 'ON,,,2027/01/17,,,,,\n';
+  assert.equal((await run({ urlCsv: () => onlyDate, cycles: 4 })).mails.length, 0);
+  const r = await run({ urlCsv: () => onlyDate, cycles: 8 });
+  assert.equal(r.mails.length, 1);
+  assert.match(r.mails[0].subject, /URL監視の2行目/);
+  assert.match(r.mails[0].text, /URLが空です/);
+});
+test('I-07 URL監視も重複防止・満室2回で再通知・翌日終了が動く', async () => {
+  const r = await run({ urlCsv: () => URL_ROW, cycles: 5, site: seq(3, 0, 0, 3) });
+  assert.equal(vacancy(r).length, 2);
+  const end = await run({ start: at('2027-01-17T23:55:00'), urlCsv: () => URL_ROW, cycles: 8, site: i => single(i >= 4 ? 5 : 0) });
+  assert.deepEqual(end.mails.map(m => m.subject), ['🏁 チェックイン日を過ぎたので監視を終了しました']);
+  assert.match(end.mails[0].text, /東横INN札幌駅南口/);
+});
+test('I-08 URL監視のログや記録にURL・店舗コード・店舗名・日付が出ない', async () => {
+  const r = await run({ urlCsv: () => URL_ROW + 'ON,https://example.com/secret-hotel,,,,,,,\n', site: () => single(1), cycles: 2 });
+  const URL_SECRET = /00059|札幌|2027|toyoko-inn|secret-hotel|example\.com/;
+  assert.doesNotMatch(r.logs, URL_SECRET);
+  assert.ok(r.state.length > 100);
+  assert.doesNotMatch(r.state, URL_SECRET);
+});
+

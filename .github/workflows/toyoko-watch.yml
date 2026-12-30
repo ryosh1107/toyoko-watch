@@ -47,6 +47,7 @@ jobs:
           MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
           MAIL_TO: ${{ secrets.MAIL_TO }}
           SHEET_ID: ${{ secrets.SHEET_ID }}
+          URL_SHEET_NAME: 'URL監視'   # URL専用のタブ名（未作成でもエラーにならない）
           TEST_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.test }}
           INTERVAL_SEC: '120'    # チェック間隔（秒）。60未満にはならない
           LOOP_MINUTES: ${{ inputs.minutes || 330 }}   # 1回の実行で動き続ける時間（分）
